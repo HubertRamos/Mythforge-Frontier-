@@ -361,16 +361,196 @@ fn roofs_and_gables() {
             .iter()
             .any(|s| s.kind == Gable && s.small)
     );
-    // Dois módulos lado a lado na aresta sul.
-    place(&mut app, Slope, 4.5, -1.5);
-    place(&mut app, DoubleGable, 3.3, 0.05);
+    // O triângulo duplo agora ocupa apenas uma fundação (uma aresta de 3 m).
+    place(&mut app, DoubleGable, 1.5, 0.05);
     assert!(
         structures(&mut app)
             .iter()
-            .any(|s| s.anchor == Anchor::Span(IVec2::ZERO, mythforge_frontier::building::Axis::X))
+            .any(|s| s.kind == DoubleGable && matches!(s.anchor, Anchor::Edge(_, _)))
     );
     assert_eq!(
-        aim(&mut app, Gable, 4.5, 0.05, false),
+        aim(&mut app, Gable, 1.5, 0.05, false),
         Err("Espaço ocupado")
     );
+}
+
+#[test]
+fn free_build_toggle_and_vertical_stacking() {
+    let mut app = builder();
+    assert!(!build(&app).free_snap, "snap automático começa ligado");
+    press(&mut app, |i| i.toggle_free_build = true);
+    assert!(build(&app).free_snap, "G desativa a assistência");
+    press(&mut app, |i| i.toggle_free_build = true);
+    assert!(!build(&app).free_snap, "G reativa a assistência");
+
+    let foundation = Structure::new(PieceKind::Foundation, Anchor::Cell(IVec2::ZERO), 0);
+    let ground_wall = Structure::new(
+        PieceKind::Wall,
+        Anchor::Edge(IVec2::ZERO, mythforge_frontier::building::Axis::X),
+        0,
+    );
+    let upper_wall = Structure::new_at_level(
+        PieceKind::Wall,
+        Anchor::Edge(IVec2::ZERO, mythforge_frontier::building::Axis::X),
+        0,
+        1,
+    );
+    let ground_pillar = Structure::new(PieceKind::Pillar, Anchor::Corner(IVec2::ZERO), 0);
+    let upper_pillar =
+        Structure::new_at_level(PieceKind::Pillar, Anchor::Corner(IVec2::ZERO), 0, 1);
+    let base = [foundation, ground_wall, ground_pillar];
+    assert_eq!(validate(&upper_wall, &base, &[]), Ok(()));
+    assert_eq!(validate(&upper_pillar, &base, &[]), Ok(()));
+}
+
+#[test]
+fn double_gable_anchor_is_one_foundation_wide() {
+    let anchor = snap(PieceKind::DoubleGable, Vec2::new(1.5, 0.0));
+    assert!(matches!(anchor, Anchor::Edge(_, _)));
+    assert!((anchor.center().x - 1.5).abs() < 0.01);
+}
+
+#[test]
+fn foundation_uses_continuous_position_without_nearby_socket() {
+    let mut app = builder();
+    assert_eq!(
+        aim(&mut app, PieceKind::Foundation, 1.1, 1.2, false),
+        Ok(())
+    );
+    let preview = build(&app).preview.unwrap();
+    match preview.piece.anchor {
+        Anchor::World(point) => {
+            assert!((point.x - 1.1).abs() < 0.001);
+            assert!((point.y - 1.2).abs() < 0.001);
+        }
+        other => panic!("fallback automático alterou a posição: {other:?}"),
+    }
+}
+
+#[test]
+fn placement_selects_the_wall_level_above_the_aimed_wall() {
+    use PieceKind::*;
+    let mut app = builder();
+    place(&mut app, Foundation, 1.5, 1.5);
+    place(&mut app, Wall, 1.5, 0.05);
+
+    app.world_mut().resource_mut::<BuildState>().assign(0, Wall);
+    let target_height = FLOOR + WALL_HEIGHT;
+    let ground_aim = Vec3::new(1.5 - target_height, 0.0, 0.05 - target_height);
+    press(&mut app, |i| {
+        i.use_slot = Some(0);
+        i.aim = Some(ground_aim);
+    });
+    let preview = build(&app).preview.unwrap();
+    assert_eq!(preview.check, Ok(()));
+    assert_eq!(preview.piece.level, 1);
+
+    press(&mut app, |i| {
+        i.attack = true;
+        i.aim = Some(ground_aim);
+    });
+    assert!(
+        structures(&mut app)
+            .iter()
+            .any(|s| s.kind == Wall && s.level == 1)
+    );
+}
+
+#[test]
+fn free_mode_allows_independent_walls_without_defining_an_axis() {
+    let mut app = builder();
+    press(&mut app, |i| i.toggle_free_build = true);
+    assert!(build(&app).free_snap);
+
+    place(&mut app, PieceKind::Wall, 1.5, 0.05);
+    let wall = structures(&mut app)
+        .into_iter()
+        .find(|s| s.kind == PieceKind::Wall)
+        .unwrap();
+    assert!(matches!(wall.anchor, Anchor::Free(_)));
+
+    place(&mut app, PieceKind::Pillar, 2.0, 0.05);
+    assert!(
+        structures(&mut app)
+            .iter()
+            .any(|s| s.kind == PieceKind::Pillar)
+    );
+}
+
+#[test]
+fn pillar_auto_snaps_to_a_free_foundation_corner() {
+    let mut app = builder();
+    let p = player(&mut app);
+    let e = enemy(&mut app);
+    set_pos(&mut app, p, 2.5, 2.5);
+    set_pos(&mut app, e, -10.0, 10.0);
+    place(&mut app, PieceKind::Foundation, 6.0, 6.0);
+    let foundation = structures(&mut app)
+        .into_iter()
+        .find(|s| s.kind == PieceKind::Foundation)
+        .unwrap();
+    let corner = foundation.anchor.center() + Vec2::splat(-CELL * 0.5);
+
+    let check = aim(&mut app, PieceKind::Pillar, corner.x, corner.y, false);
+    assert_eq!(check, Ok(()));
+    let preview = build(&app).preview.unwrap();
+    assert!(preview.piece.anchor.center().distance(corner) < 0.001);
+}
+
+#[test]
+fn wall_snap_respects_the_rotation_of_a_free_foundation() {
+    let mut app = builder();
+    let p = player(&mut app);
+    let e = enemy(&mut app);
+    set_pos(&mut app, p, 2.5, 2.5);
+    set_pos(&mut app, e, -10.0, 10.0);
+    press(&mut app, |i| i.rotate = true);
+    place(&mut app, PieceKind::Foundation, 6.0, 6.0);
+
+    // A borda norte local, após 90°, fica no lado oeste do mundo.
+    let check = aim(&mut app, PieceKind::Wall, 4.5, 6.0, false);
+    assert_eq!(check, Ok(()));
+    let preview = build(&app).preview.unwrap();
+    assert!(preview.piece.anchor.center().distance(Vec2::new(4.5, 6.0)) < 0.001);
+    assert_eq!(
+        preview.piece.rot, 3,
+        "R aplica a inversão de 180° do socket da parede"
+    );
+}
+
+#[test]
+fn adjacent_foundations_snap_edge_to_edge_without_grid_origin() {
+    let mut app = builder();
+    place(&mut app, PieceKind::Foundation, 1.1, 1.2);
+    let check = aim(&mut app, PieceKind::Foundation, 4.1, 1.2, false);
+    assert_eq!(check, Ok(()));
+    let preview = build(&app).preview.unwrap();
+    assert!(preview.piece.anchor.center().distance(Vec2::new(4.1, 1.2)) < 0.001);
+    assert!(matches!(preview.piece.anchor, Anchor::World(_)));
+}
+
+#[test]
+fn foundation_placed_freely_auto_snaps_wall_to_its_edge() {
+    let mut app = builder();
+    place(&mut app, PieceKind::Foundation, 1.1, 1.2);
+    let foundation = structures(&mut app)
+        .into_iter()
+        .find(|s| s.kind == PieceKind::Foundation)
+        .unwrap();
+    let origin = foundation.anchor.center();
+
+    // Mira para perto da borda: o snap automático alinha a parede sem G.
+    press(&mut app, |i| {
+        i.use_slot = Some(1);
+        i.aim = Some(Vec3::new(origin.x + 0.5 - FLOOR, 0.0, origin.y - FLOOR));
+    });
+    let preview = build(&app).preview.unwrap();
+    assert!(
+        preview.check.is_ok(),
+        "parede não encaixou: {:?}",
+        preview.check
+    );
+    assert!((preview.piece.anchor.center().x - (origin.x + CELL * 0.5)).abs() < 0.001);
+    assert!((preview.piece.anchor.center().y - origin.y).abs() < 0.001);
+    assert_eq!(preview.piece.rot, 1);
 }

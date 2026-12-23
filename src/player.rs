@@ -2,7 +2,7 @@ use bevy::{prelude::*, window::PrimaryWindow};
 
 use crate::{
     abilities::{Abilities, Skill},
-    building::{self, Structure},
+    building::{self, BuildState, Structure},
     combat::Combo,
     common::*,
     config::*,
@@ -24,11 +24,13 @@ pub struct Intent {
     pub movement: Vec2,
     pub attack: bool,
     pub ability: [bool; 3],
-    /// Ponto do chão sob o cursor.
+    /// Ponto do chão sob o cursor na construção ou sob a mira fixa no combate.
     pub aim: Option<Vec3>,
     pub use_slot: Option<usize>,
     pub restart: bool,
     pub toggle_build: bool,
+    pub toggle_free_build: bool,
+    pub remove_structure: bool,
     pub rotate: bool,
     pub interact: bool,
 }
@@ -77,8 +79,10 @@ fn read_controls(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     open: Res<InventoryOpen>,
+    build: Res<BuildState>,
     window: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    player: Query<&Transform, With<Player>>,
     mut intent: ResMut<Intent>,
 ) {
     let axis = |pos, neg| (keys.pressed(pos) as i8 - keys.pressed(neg) as i8) as f32;
@@ -94,6 +98,8 @@ fn read_controls(
     intent.ability = [KeyCode::KeyZ, KeyCode::KeyX, KeyCode::KeyC].map(|k| keys.just_pressed(k));
     intent.toggle_build = keys.just_pressed(KeyCode::Digit7);
     intent.rotate = keys.just_pressed(KeyCode::KeyR);
+    intent.toggle_free_build = keys.just_pressed(KeyCode::KeyG);
+    intent.remove_structure = keys.just_pressed(KeyCode::KeyQ);
     intent.interact = keys.just_pressed(KeyCode::KeyF);
     intent.use_slot = [
         KeyCode::Digit1,
@@ -109,8 +115,17 @@ fn read_controls(
         .single()
         .ok()
         .zip(camera.single().ok())
-        .and_then(|(w, (c, t))| {
-            let ray = c.viewport_to_world(t, w.cursor_position()?).ok()?;
+        .zip(player.single().ok())
+        .and_then(|((w, (c, t)), player)| {
+            let viewport_point = if build.active {
+                // Em qualquer modo de construção, a mira sai e a peça acompanha o mouse.
+                w.cursor_position()?
+            } else {
+                let player_screen = c.world_to_viewport(t, player.translation).ok()?;
+                // Mira fixa de combate, mais alta e à esquerda.
+                player_screen + Vec2::new(34.0, -80.0)
+            };
+            let ray = c.viewport_to_world(t, viewport_point).ok()?;
             let distance = -ray.origin.y / ray.direction.y;
             (distance > 0.0).then(|| ray.origin + *ray.direction * distance)
         });

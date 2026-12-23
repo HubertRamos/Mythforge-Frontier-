@@ -4,13 +4,12 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     ui::UiGlobalTransform,
-    window::PrimaryWindow,
+    window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
 
 use crate::{
     abilities::{Abilities, NAMES},
     building::BuildState,
-    combat::Weapon,
     common::*,
     config::COOLDOWNS,
     inventory::*,
@@ -73,11 +72,7 @@ struct CombatPanel;
 #[derive(Component)]
 struct BuildHelp;
 #[derive(Component)]
-struct AttackSlot(usize);
-#[derive(Component)]
-struct AttackName(usize);
-#[derive(Component)]
-struct AttackIcon;
+struct Crosshair;
 
 #[derive(Component)]
 struct DamageNumber {
@@ -203,6 +198,8 @@ pub fn plugin(app: &mut App) {
             (
                 update_hud,
                 update_action_panels,
+                update_crosshair,
+                cursor_visibility,
                 update_inventory,
                 drag_items,
                 damage_numbers,
@@ -328,10 +325,52 @@ fn build(
     commands.spawn((
         corner(Some(10.0), Some(12.0), None, None),
         children![text(
-            "WASD mover | Clique: atacar | Z X C habilidades\nE inventário | 1-6 selecionar | 7 construir | F porta | R reiniciar",
+            "WASD mover | Clique: atacar | Z X C habilidades\nE inventário | 1-6 selecionar | 7 construir | G encaixe livre | F porta | R reiniciar",
             14.0,
             Color::srgb(0.85, 0.85, 0.9)
         )],
+    ));
+    commands.spawn((
+        Crosshair,
+        Node {
+            position_type: PositionType::Absolute,
+            width: px(18.0),
+            height: px(18.0),
+            ..default()
+        },
+        children![
+            (
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(2.0),
+                    height: px(18.0),
+                    left: px(8.0),
+                    ..default()
+                },
+                BackgroundColor(Color::WHITE)
+            ),
+            (
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(18.0),
+                    height: px(2.0),
+                    top: px(8.0),
+                    ..default()
+                },
+                BackgroundColor(Color::WHITE)
+            ),
+            (
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(4.0),
+                    height: px(4.0),
+                    left: px(7.0),
+                    top: px(7.0),
+                    ..default()
+                },
+                BackgroundColor(GOLD)
+            ),
+        ],
     ));
     commands.spawn((
         Node {
@@ -416,18 +455,6 @@ fn build(
             panel(corner(None, None, Some(10.0), Some(10.0))),
         ))
         .with_children(|row| {
-            for i in 0..3 {
-                row.spawn((AttackSlot(i), slot(58.0, DIM)))
-                    .with_children(|s| {
-                        s.spawn((AttackIcon, picture(icons[FIST_ICON].clone(), 28.0)));
-                        s.spawn(key_label("LMB".into()));
-                        s.spawn((
-                            AttackName(i),
-                            corner(None, Some(2.0), Some(0.0), None),
-                            text("", 9.0, Color::WHITE),
-                        ));
-                    });
-            }
             row.spawn(Node {
                 width: px(4),
                 ..default()
@@ -461,7 +488,7 @@ fn build(
         ))
         .with_children(|p| {
             p.spawn(text(
-                "MODO CONSTRUTOR\nLMB posicionar\nR girar  F porta\n7 sair",
+                "MODO CONSTRUTOR\nLMB posicionar\nR girar  G livre  F porta\n7 sair",
                 13.0,
                 GOLD,
             ));
@@ -610,7 +637,12 @@ fn update_hud(
             (Some(piece), preview) => {
                 let left = inventory.count(ItemKind::Piece(piece));
                 let status = preview.and_then(|p| p.check.err()).unwrap_or("");
-                format!("{} x{left}  {status}", piece.name())
+                let mode = if build.free_snap {
+                    "POSICIONAMENTO LIVRE"
+                } else {
+                    "ENCAIXE AUTOMÁTICO"
+                };
+                format!("{} x{left}  [{mode}] {status}", piece.name())
             }
             (None, _) => "Slot vazio: abra o inventário (E)".into(),
         }
@@ -675,67 +707,40 @@ fn update_hud(
 fn update_action_panels(
     inventory: Res<Inventory>,
     build: Res<BuildState>,
-    icons: Res<Icons>,
-    player: Query<&Player>,
     mut borders: Query<
-        (
-            &mut BorderColor,
-            Option<&HudSlot>,
-            Option<&TableSlot>,
-            Option<&AttackSlot>,
-        ),
-        Or<(With<HudSlot>, With<TableSlot>, With<AttackSlot>)>,
+        (&mut BorderColor, Option<&HudSlot>, Option<&TableSlot>),
+        Or<(With<HudSlot>, With<TableSlot>)>,
     >,
-    mut names: Query<(&AttackName, &mut Text)>,
-    mut attack_icons: Query<&mut ImageNode, With<AttackIcon>>,
     mut combat: Query<&mut Visibility, (With<CombatPanel>, Without<BuildHelp>)>,
     mut help: Query<&mut Visibility, With<BuildHelp>>,
 ) {
-    let Ok(player) = player.single() else {
-        return;
-    };
-    let weapon = inventory.weapon();
-    let step = player.combo.current.as_ref().map(|s| s.step);
-    for (mut border, hud, table, attack) in &mut borders {
+    for (mut border, hud, table) in &mut borders {
         let selected = if build.active {
             build.selected
         } else {
             inventory.active
         };
-        let color = match (hud, table, attack) {
-            (Some(HudSlot(i)), ..) if *i == selected => Color::WHITE,
-            (_, Some(_), _) if build.active => Color::WHITE,
-            (_, Some(_), _) => GOLD,
-            (.., Some(AttackSlot(i))) if step == Some(*i) => Color::WHITE,
+        let color = match (hud, table) {
+            (Some(HudSlot(i)), _) if *i == selected => Color::WHITE,
+            (_, Some(_)) if build.active => Color::WHITE,
+            (_, Some(_)) => GOLD,
             _ => DIM,
         };
         *border = BorderColor::all(color);
     }
-    for (AttackName(i), mut text) in &mut names {
-        let name = weapon.attack_names()[*i];
-        if text.0 != name {
-            text.0 = name.into();
-        }
-    }
-    let index = match weapon {
-        Weapon::Sword => ItemKind::Sword.index(),
-        Weapon::Unarmed => FIST_ICON,
-    };
-    for mut image in &mut attack_icons {
-        image.image = icons.0[index].clone();
-    }
-    let visible = |yes: bool| {
-        if yes {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        }
-    };
     for mut v in &mut combat {
-        *v = visible(!build.active);
+        *v = if build.active {
+            Visibility::Hidden
+        } else {
+            Visibility::Visible
+        };
     }
     for mut v in &mut help {
-        *v = visible(build.active);
+        *v = if build.active {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
     }
 }
 
@@ -835,6 +840,50 @@ fn drag_items(
             Some(slot) if build.active => inventory.assign_build(slot, &mut build),
             _ => inventory.release(hovered),
         }
+    }
+}
+
+fn cursor_visibility(
+    open: Res<InventoryOpen>,
+    build: Res<BuildState>,
+    mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) {
+    if let Ok(mut cursor) = cursor.single_mut() {
+        // O cursor fica livre e visível durante todo o modo de construção.
+        cursor.grab_mode = CursorGrabMode::None;
+        cursor.visible = open.0 || build.active;
+    }
+}
+
+fn update_crosshair(
+    build: Res<BuildState>,
+    player: Query<&Transform, With<Player>>,
+    camera: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    mut crosshair: Query<&mut Node, With<Crosshair>>,
+) {
+    let (Ok(player), Ok((camera, transform)), Ok(window), Ok(mut node)) = (
+        player.single(),
+        camera.single(),
+        window.single(),
+        crosshair.single_mut(),
+    ) else {
+        return;
+    };
+    if build.active {
+        node.display = Display::None;
+        return;
+    }
+    if let Ok(screen) = camera.world_to_viewport(transform, player.translation) {
+        let x = screen.x + 34.0;
+        let y = screen.y - 80.0;
+        node.left = px(x - 9.0);
+        node.top = px(y - 9.0);
+        node.display = if x >= 0.0 && y >= 0.0 && x < window.width() && y < window.height() {
+            Display::Flex
+        } else {
+            Display::None
+        };
     }
 }
 

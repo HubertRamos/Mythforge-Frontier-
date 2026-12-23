@@ -97,7 +97,7 @@ impl Axis {
 }
 
 /// Onde a peça se encaixa. Os vetores são índices da grade (x, z).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Anchor {
     Cell(IVec2),
     Corner(IVec2),
@@ -105,6 +105,10 @@ pub enum Anchor {
     Edge(IVec2, Axis),
     /// Duas arestas seguidas a partir do vértice dado.
     Span(IVec2, Axis),
+    /// Posição contínua com validação normal (fallback do snap automático).
+    World(Vec2),
+    /// Posição contínua sem assistência nem exigência de suporte (modo livre).
+    Free(Vec2),
 }
 
 impl Anchor {
@@ -115,6 +119,7 @@ impl Anchor {
             Self::Corner(v) => v.as_vec2() * CELL,
             Self::Edge(v, axis) => (v.as_vec2() + axis.step().as_vec2() * 0.5) * CELL,
             Self::Span(v, axis) => (v + axis.step()).as_vec2() * CELL,
+            Self::World(point) | Self::Free(point) => point,
         }
     }
 
@@ -122,6 +127,7 @@ impl Anchor {
         match self {
             Self::Edge(v, a) => vec![(v, a)],
             Self::Span(v, a) => vec![(v, a), (v + a.step(), a)],
+            Self::World(_) | Self::Free(_) => Vec::new(),
             _ => Vec::new(),
         }
     }
@@ -134,6 +140,9 @@ impl Anchor {
         match self {
             Self::Cell(c) => cell(c),
             Self::Corner(v) => vertex(v),
+            Self::World(p) | Self::Free(p) => {
+                p.abs().cmple(Vec2::splat(CELLS.end as f32 * CELL)).all()
+            }
             _ => self
                 .edges()
                 .iter()
@@ -158,19 +167,127 @@ pub fn snap(kind: PieceKind, point: Vec2) -> Anchor {
             Anchor::Cell(u.floor().as_ivec2())
         }
         PieceKind::Pillar => Anchor::Corner(u.round().as_ivec2()),
-        PieceKind::DoubleGable => {
-            let (mut v, axis) = edge();
-            match axis {
-                Axis::X => v.x = u.x.round() as i32 - 1,
-                Axis::Z => v.y = u.y.round() as i32 - 1,
-            }
-            Anchor::Span(v, axis)
-        }
         _ => {
             let (v, axis) = edge();
             Anchor::Edge(v, axis)
         }
     }
+}
+
+/// Rotaciona uma coordenada local XZ conforme a orientação da estrutura.
+fn rotate_local(point: Vec2, rot: u8) -> Vec2 {
+    Mat2::from_angle(std::f32::consts::FRAC_PI_2 * f32::from(rot % 4)) * point
+}
+
+/// Procura sockets geométricos nas estruturas existentes. O ponto livre continua
+/// sendo o fallback; o snap só intervém quando encontra uma conexão compatível.
+pub fn find_auto_snap(
+    kind: PieceKind,
+    point: Vec2,
+    requested_rot: u8,
+    level: i32,
+    all: &[Structure],
+) -> Option<(Vec2, u8)> {
+    let mut best: Option<(Vec2, u8, f32)> = None;
+    let mut consider = |candidate: Vec2, rot: u8, radius: f32| {
+        let distance = candidate.distance(point);
+        if distance <= radius && best.is_none_or(|(_, _, score)| distance < score) {
+            best = Some((candidate, rot % 4, distance));
+        }
+    };
+
+    for host in all {
+        let center = host.anchor.center();
+        let host_rot = host.rot % 4;
+        match kind {
+            PieceKind::Foundation if host.kind == PieceKind::Foundation => {
+                // Quatro sockets laterais: fundações vizinhas ficam encostadas,
+                // mesmo quando a primeira foi posicionada fora da grade.
+                for offset in [
+                    Vec2::new(CELL, 0.0),
+                    Vec2::new(-CELL, 0.0),
+                    Vec2::new(0.0, CELL),
+                    Vec2::new(0.0, -CELL),
+                ] {
+                    consider(
+                        center + rotate_local(offset, host_rot),
+                        host_rot.wrapping_add(requested_rot),
+                        2.0,
+                    );
+                }
+            }
+            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway
+                if host.kind == PieceKind::Foundation && level == 0 =>
+            {
+                // Quatro sockets de borda no topo da fundação.
+                for (offset, edge_rot) in [
+                    (Vec2::new(0.0, -CELL * 0.5), 0),
+                    (Vec2::new(0.0, CELL * 0.5), 0),
+                    (Vec2::new(-CELL * 0.5, 0.0), 1),
+                    (Vec2::new(CELL * 0.5, 0.0), 1),
+                ] {
+                    consider(
+                        center + rotate_local(offset, host_rot),
+                        host_rot
+                            .wrapping_add(edge_rot)
+                            .wrapping_add((requested_rot % 2) * 2),
+                        1.85,
+                    );
+                }
+            }
+            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway
+                if host.kind.is_wall() && host.level + 1 == level =>
+            {
+                // Socket superior da parede: permite empilhar o próximo nível.
+                consider(center, host.rot.wrapping_add((requested_rot % 2) * 2), 1.5);
+            }
+            PieceKind::Pillar if host.kind == PieceKind::Foundation && level == 0 => {
+                // Quatro sockets de canto, alinhados à rotação da fundação.
+                for offset in [
+                    Vec2::new(-CELL * 0.5, -CELL * 0.5),
+                    Vec2::new(CELL * 0.5, -CELL * 0.5),
+                    Vec2::new(-CELL * 0.5, CELL * 0.5),
+                    Vec2::new(CELL * 0.5, CELL * 0.5),
+                ] {
+                    consider(
+                        center + rotate_local(offset, host_rot),
+                        host_rot.wrapping_add(requested_rot),
+                        1.55,
+                    );
+                }
+            }
+            PieceKind::Pillar if host.kind == PieceKind::Pillar && host.level + 1 == level => {
+                consider(center, host.rot, 1.5);
+            }
+            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway
+                if host.kind.is_wall() && host.level == level =>
+            {
+                let direction = rotate_local(Vec2::X, host.rot) * (CELL * 0.5);
+                consider(
+                    center + direction,
+                    host.rot.wrapping_add((requested_rot % 2) * 2),
+                    1.55,
+                );
+                consider(
+                    center - direction,
+                    host.rot.wrapping_add((requested_rot % 2) * 2),
+                    1.55,
+                );
+            }
+            PieceKind::Pillar if host.kind.is_wall() && host.level == level => {
+                let direction = rotate_local(Vec2::X, host.rot) * (CELL * 0.5);
+                consider(center + direction, host.rot, 1.55);
+                consider(center - direction, host.rot, 1.55);
+            }
+            PieceKind::Door if host.kind == PieceKind::Doorway && host.level == level => {
+                consider(center, host.rot.wrapping_add(requested_rot), 1.25);
+            }
+            // Tetos e telhados mantêm a grade modular já usada pelo protótipo.
+            _ => {}
+        }
+    }
+
+    best.map(|(position, rot, _)| (position, rot))
 }
 
 /// A câmera isométrica olha na direção (-1,-1,-1): o ponto do chão sob o cursor
@@ -185,6 +302,8 @@ pub struct Structure {
     pub anchor: Anchor,
     /// Quartos de volta.
     pub rot: u8,
+    /// Nível vertical: 0 é o térreo; cada nível acrescenta uma altura de parede.
+    pub level: i32,
     /// Só para portas.
     pub open: bool,
     /// Triângulo pequeno, que fecha a ponta de um teto /\.
@@ -197,13 +316,24 @@ impl Structure {
             kind,
             anchor,
             rot,
+            level: 0,
             open: false,
             small: false,
         }
     }
 
+    pub fn new_at_level(kind: PieceKind, anchor: Anchor, rot: u8, level: i32) -> Self {
+        Self {
+            level,
+            ..Self::new(kind, anchor, rot)
+        }
+    }
+
     pub fn yaw(&self) -> f32 {
         use std::f32::consts::{FRAC_PI_2, PI};
+        if matches!(self.anchor, Anchor::Free(_) | Anchor::World(_)) {
+            return -FRAC_PI_2 * f32::from(self.rot % 4);
+        }
         match self.anchor {
             Anchor::Edge(_, axis) | Anchor::Span(_, axis) => {
                 let base = if axis == Axis::Z { -FRAC_PI_2 } else { 0.0 };
@@ -235,13 +365,44 @@ impl Structure {
             (PieceKind::Pillar, _) => {
                 vec![Rect::from_center_half_size(c, Vec2::splat(HALF_THICK))]
             }
+            (PieceKind::Doorway, Anchor::Free(_) | Anchor::World(_)) => {
+                let angle = self.yaw();
+                let along = Vec2::new(angle.cos(), -angle.sin());
+                let normal = Vec2::new(-along.y, along.x) * HALF_THICK;
+                let half = along * (CELL / 2.0);
+                vec![
+                    Rect::from_corners(c - half - normal, c - along * OPENING + normal),
+                    Rect::from_corners(c + along * OPENING - normal, c + half + normal),
+                ]
+            }
+            (k, Anchor::Free(_) | Anchor::World(_))
+                if (k.is_wall() && k != PieceKind::Doorway)
+                    || (k == PieceKind::Door && !self.open) =>
+            {
+                let angle = self.yaw();
+                let along = Vec2::new(angle.cos(), -angle.sin());
+                let normal = Vec2::new(-along.y, along.x) * HALF_THICK;
+                let half = along
+                    * (if k == PieceKind::Door {
+                        OPENING
+                    } else {
+                        CELL / 2.0
+                    });
+                vec![Rect::from_corners(c - half - normal, c + half + normal)]
+            }
             _ => Vec::new(),
         }
     }
 }
 
 pub fn solids<'a>(structures: impl IntoIterator<Item = &'a Structure>) -> Vec<Rect> {
-    structures.into_iter().flat_map(Structure::solids).collect()
+    // Colisões de movimento e combate são do nível térreo; paredes superiores
+    // não devem bloquear o jogador que ainda está no chão.
+    structures
+        .into_iter()
+        .filter(|s| s.level == 0)
+        .flat_map(Structure::solids)
+        .collect()
 }
 
 /// Empurra um círculo para fora das caixas.
@@ -299,21 +460,34 @@ pub fn blocked(from: Vec3, to: Vec3, rects: &[Rect]) -> bool {
 }
 
 pub fn floor_height(at: Vec3, structures: &[Structure]) -> f32 {
-    let cell = Anchor::Cell((at.xz() / CELL).floor().as_ivec2());
-    let on = structures
-        .iter()
-        .any(|s| s.kind == PieceKind::Foundation && s.anchor == cell);
+    let on = structures.iter().any(|s| {
+        if s.kind != PieceKind::Foundation {
+            return false;
+        }
+        let local = Mat2::from_angle(-std::f32::consts::FRAC_PI_2 * f32::from(s.rot % 4))
+            * (at.xz() - s.anchor.center());
+        local.abs().cmple(Vec2::splat(CELL * 0.5)).all()
+    });
     if on { FLOOR } else { 0.0 }
 }
 
 fn foundation_at(cell: IVec2, all: &[Structure]) -> bool {
+    let center = Anchor::Cell(cell).center();
     all.iter()
-        .any(|s| s.kind == PieceKind::Foundation && s.anchor == Anchor::Cell(cell))
+        .any(|s| s.kind == PieceKind::Foundation && s.anchor.center().distance(center) < 0.12)
 }
 
-fn wall_on(edge: (IVec2, Axis), all: &[Structure]) -> bool {
+fn wall_on(edge: (IVec2, Axis), all: &[Structure], level: i32) -> bool {
+    let center = Anchor::Edge(edge.0, edge.1).center();
     all.iter()
-        .any(|s| s.kind.is_wall() && s.anchor == Anchor::Edge(edge.0, edge.1))
+        .any(|s| s.kind.is_wall() && s.level == level && s.anchor.center().distance(center) < 0.12)
+}
+
+fn pillar_on(corner: IVec2, all: &[Structure], level: i32) -> bool {
+    let center = Anchor::Corner(corner).center();
+    all.iter().any(|s| {
+        s.kind == PieceKind::Pillar && s.level == level && s.anchor.center().distance(center) < 0.12
+    })
 }
 
 /// Células dos dois lados de uma aresta.
@@ -326,7 +500,7 @@ fn beside((v, axis): (IVec2, Axis)) -> [IVec2; 2] {
 }
 
 /// Célula com parede numa borda ou pilar num canto.
-fn held(cell: IVec2, all: &[Structure]) -> bool {
+fn held(cell: IVec2, all: &[Structure], level: i32) -> bool {
     let edges = [
         (cell, Axis::X),
         (cell + IVec2::Y, Axis::X),
@@ -334,11 +508,8 @@ fn held(cell: IVec2, all: &[Structure]) -> bool {
         (cell + IVec2::X, Axis::Z),
     ];
     let corners = [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE];
-    edges.into_iter().any(|e| wall_on(e, all))
-        || corners.into_iter().any(|c| {
-            all.iter()
-                .any(|s| s.kind == PieceKind::Pillar && s.anchor == Anchor::Corner(cell + c))
-        })
+    edges.into_iter().any(|e| wall_on(e, all, level))
+        || corners.into_iter().any(|c| pillar_on(cell + c, all, level))
 }
 
 fn roof_at(cell: IVec2, all: &[Structure]) -> Option<&Structure> {
@@ -360,47 +531,154 @@ pub fn needs_small_gable(anchor: Anchor, all: &[Structure]) -> bool {
 
 /// Regras de encaixe. `bodies` são as posições de jogador e inimigos.
 pub fn validate(piece: &Structure, all: &[Structure], bodies: &[Vec3]) -> Result<(), &'static str> {
-    let Structure { kind, anchor, .. } = *piece;
+    let Structure {
+        kind,
+        anchor,
+        level,
+        ..
+    } = *piece;
     if !anchor.inside_arena() {
         return Err("Fora da arena");
     }
     let taken = all.iter().any(|s| {
         if kind.is_roof() {
-            return s.kind.is_roof() && s.anchor == anchor;
+            return s.kind.is_roof() && s.anchor == anchor && s.level == level;
         }
         if matches!(kind, PieceKind::Gable | PieceKind::DoubleGable) {
             return matches!(s.kind, PieceKind::Gable | PieceKind::DoubleGable)
-                && s.anchor.edges().iter().any(|e| anchor.edges().contains(e));
+                && s.anchor.edges().iter().any(|e| anchor.edges().contains(e))
+                && s.level == level;
         }
         if kind.is_wall() {
-            return s.kind.is_wall() && s.anchor == anchor;
+            return s.kind.is_wall() && s.anchor == anchor && s.level == level;
         }
-        s.kind == kind && s.anchor == anchor
+        s.kind == kind && s.anchor == anchor && s.level == level
     });
     if taken {
         return Err("Espaço ocupado");
     }
-    let supported = match (kind, anchor) {
-        (PieceKind::Foundation, _) => true,
-        (PieceKind::Pillar, Anchor::Corner(v)) => [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE]
-            .into_iter()
-            .any(|c| foundation_at(v - c, all)),
-        (PieceKind::Door, Anchor::Edge(v, a)) => all
-            .iter()
-            .any(|s| s.kind == PieceKind::Doorway && s.anchor == Anchor::Edge(v, a)),
-        (PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway, Anchor::Edge(v, a)) => {
-            beside((v, a)).into_iter().any(|c| foundation_at(c, all))
-        }
-        (_, Anchor::Cell(c)) => {
-            held(c, all)
-                || [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y]
+    let duplicate_free_pose = matches!(anchor, Anchor::Free(_) | Anchor::World(_))
+        && all.iter().any(|other| {
+            if other.level != level {
+                return false;
+            }
+            let same_position = other.anchor.center().distance(anchor.center()) < 0.12;
+            if !same_position {
+                return false;
+            }
+            if kind.is_wall() {
+                other.kind.is_wall()
+            } else if kind.is_roof() {
+                other.kind.is_roof()
+            } else {
+                other.kind == kind
+            }
+        });
+    if duplicate_free_pose {
+        return Err("Espaço ocupado");
+    }
+    let supported = if matches!(anchor, Anchor::Free(_)) {
+        true
+    } else if matches!(anchor, Anchor::World(_)) {
+        match kind {
+            PieceKind::Foundation => true,
+            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway if level == 0 => {
+                all.iter().any(|host| {
+                    if host.kind == PieceKind::Foundation {
+                        let c = host.anchor.center();
+                        [
+                            Vec2::new(0.0, -CELL * 0.5),
+                            Vec2::new(0.0, CELL * 0.5),
+                            Vec2::new(-CELL * 0.5, 0.0),
+                            Vec2::new(CELL * 0.5, 0.0),
+                        ]
+                        .into_iter()
+                        .any(|offset| {
+                            (c + rotate_local(offset, host.rot)).distance(anchor.center()) < 0.12
+                        })
+                    } else if host.kind.is_wall() && host.level == level {
+                        let d = rotate_local(Vec2::X, host.rot) * (CELL * 0.5);
+                        (host.anchor.center() + d).distance(anchor.center()) < 0.12
+                            || (host.anchor.center() - d).distance(anchor.center()) < 0.12
+                    } else {
+                        false
+                    }
+                })
+            }
+            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway if level > 0 => {
+                all.iter().any(|host| {
+                    host.kind.is_wall()
+                        && host.level + 1 == level
+                        && host.anchor.center().distance(anchor.center()) < 0.12
+                })
+            }
+            PieceKind::Pillar if level == 0 => all.iter().any(|host| {
+                if host.kind == PieceKind::Foundation {
+                    let c = host.anchor.center();
+                    [
+                        Vec2::new(-CELL * 0.5, -CELL * 0.5),
+                        Vec2::new(CELL * 0.5, -CELL * 0.5),
+                        Vec2::new(-CELL * 0.5, CELL * 0.5),
+                        Vec2::new(CELL * 0.5, CELL * 0.5),
+                    ]
                     .into_iter()
-                    .any(|d| roof_at(c + d, all).is_some() && held(c + d, all))
+                    .any(|offset| {
+                        (c + rotate_local(offset, host.rot)).distance(anchor.center()) < 0.12
+                    })
+                } else if host.kind.is_wall() && host.level == level {
+                    let d = rotate_local(Vec2::X, host.rot) * (CELL * 0.5);
+                    (host.anchor.center() + d).distance(anchor.center()) < 0.12
+                        || (host.anchor.center() - d).distance(anchor.center()) < 0.12
+                } else {
+                    false
+                }
+            }),
+            PieceKind::Pillar if level > 0 => all.iter().any(|host| {
+                host.kind == PieceKind::Pillar
+                    && host.level + 1 == level
+                    && host.anchor.center().distance(anchor.center()) < 0.12
+            }),
+            PieceKind::Door => all.iter().any(|host| {
+                host.kind == PieceKind::Doorway
+                    && host.level == level
+                    && host.anchor.center().distance(anchor.center()) < 0.12
+            }),
+            _ => false,
         }
-        _ => anchor
-            .edges()
-            .into_iter()
-            .all(|e| wall_on(e, all) || beside(e).into_iter().any(|c| roof_at(c, all).is_some())),
+    } else {
+        match (kind, anchor) {
+            (PieceKind::Foundation, _) => true,
+            (PieceKind::Pillar, Anchor::Corner(v)) if level == 0 => {
+                [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE]
+                    .into_iter()
+                    .any(|c| foundation_at(v - c, all))
+            }
+            (PieceKind::Pillar, Anchor::Corner(v)) if level > 0 => pillar_on(v, all, level - 1),
+            (PieceKind::Door, Anchor::Edge(v, a)) => all.iter().any(|s| {
+                s.kind == PieceKind::Doorway && s.anchor == Anchor::Edge(v, a) && s.level == level
+            }),
+            (PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway, Anchor::Edge(v, a))
+                if level == 0 =>
+            {
+                beside((v, a)).into_iter().any(|c| foundation_at(c, all))
+            }
+            (PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway, Anchor::Edge(v, a))
+                if level > 0 =>
+            {
+                wall_on((v, a), all, level - 1)
+                    || pillar_on(v, all, level - 1)
+                    || pillar_on(v + a.step(), all, level - 1)
+            }
+            (_, Anchor::Cell(c)) => {
+                held(c, all, level)
+                    || [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y]
+                        .into_iter()
+                        .any(|d| roof_at(c + d, all).is_some() && held(c + d, all, level))
+            }
+            _ => anchor.edges().into_iter().all(|e| {
+                wall_on(e, all, level) || beside(e).into_iter().any(|c| roof_at(c, all).is_some())
+            }),
+        }
     };
     if !supported {
         return Err(match kind {
@@ -422,7 +700,7 @@ pub fn validate(piece: &Structure, all: &[Structure], bodies: &[Vec3]) -> Result
             .iter()
             .any(|r| b.xz().distance(b.xz().clamp(r.min, r.max)) < BODY_RADIUS)
     };
-    if bodies.iter().any(inside) {
+    if level == 0 && bodies.iter().any(inside) {
         return Err("Há alguém no caminho");
     }
     Ok(())
@@ -441,8 +719,11 @@ pub struct BuildState {
     pub active: bool,
     pub selected: usize,
     pub rot: u8,
+    pub free_snap: bool,
     pub bar: [Option<PieceKind>; 6],
     pub preview: Option<Preview>,
+    /// Peça sob a mira, destacada como alvo de remoção.
+    pub remove_target: Option<Entity>,
 }
 
 impl Default for BuildState {
@@ -452,8 +733,10 @@ impl Default for BuildState {
             active: false,
             selected: 0,
             rot: 0,
+            free_snap: false,
             bar: [Foundation, Wall, WindowWall, Doorway, Door, Ceiling].map(Some),
             preview: None,
+            remove_target: None,
         }
     }
 }
@@ -479,7 +762,7 @@ pub fn not_building(build: Res<BuildState>) -> bool {
 pub fn plugin(app: &mut App) {
     app.init_resource::<BuildState>().add_systems(
         Update,
-        (mode, place, doors)
+        (mode, place, remove_structure, doors)
             .chain()
             .in_set(GameSet::Act)
             .before(crate::inventory::use_item),
@@ -511,6 +794,10 @@ fn mode(
     if intent.rotate {
         build.rot = (build.rot + 1) % 4;
     }
+    if intent.toggle_free_build {
+        // Como no MF original: G alterna apenas a assistência automática de snap.
+        build.free_snap = !build.free_snap;
+    }
 }
 
 fn place(
@@ -530,26 +817,130 @@ fn place(
         return;
     };
     let all: Vec<Structure> = structures.iter().copied().collect();
-    let height = if kind.is_upper() { UPPER } else { FLOOR };
-    let anchor = snap(kind, aim_at_height(aim, height));
-    let mut piece = Structure::new(kind, anchor, build.rot);
-    piece.small = kind == PieceKind::Gable && needs_small_gable(anchor, &all);
     let at: Vec<Vec3> = bodies.iter().map(|t| t.translation).collect();
-    let check = if inventory.count(ItemKind::Piece(kind)) == 0 {
-        Err("Sem peças no inventário")
-    } else if anchor.inside_arena()
-        && anchor.center().distance(player.translation.xz()) > BUILD_REACH
-    {
-        Err("Longe demais")
+    let vertical_piece = kind.is_wall() || kind == PieceKind::Pillar;
+    let max_level = if vertical_piece && !build.free_snap {
+        5
     } else {
-        validate(&piece, &all, &at)
+        0
     };
+    let mut chosen: Option<(Structure, Result<(), &'static str>)> = None;
+    for level in 0..=max_level {
+        let height = if kind.is_upper() {
+            UPPER + level as f32 * WALL_HEIGHT
+        } else {
+            FLOOR + level as f32 * WALL_HEIGHT
+        };
+        let point = aim_at_height(aim, height);
+        let auto_snap = if !build.free_snap {
+            find_auto_snap(kind, point, build.rot, level, &all)
+        } else {
+            None
+        };
+        let (anchor, piece_rot) = if let Some((position, rotation)) = auto_snap {
+            (Anchor::World(position), rotation)
+        } else if kind.is_upper() && !build.free_snap {
+            // Telhados continuam usando os encaixes modulares de célula/aresta.
+            (snap(kind, point), build.rot)
+        } else {
+            // Sem socket compatível, qualquer peça pode ser posicionada no terreno.
+            (
+                if build.free_snap {
+                    Anchor::Free(point)
+                } else {
+                    Anchor::World(point)
+                },
+                build.rot,
+            )
+        };
+        let mut piece = Structure::new_at_level(kind, anchor, piece_rot, level);
+        piece.small = kind == PieceKind::Gable && needs_small_gable(anchor, &all);
+        let check = if inventory.count(ItemKind::Piece(kind)) == 0 {
+            Err("Sem peças no inventário")
+        } else if anchor.inside_arena()
+            && anchor.center().distance(player.translation.xz()) > BUILD_REACH
+        {
+            Err("Longe demais")
+        } else {
+            validate(&piece, &all, &at)
+        };
+        if chosen.is_none() || check.is_ok() {
+            chosen = Some((piece, check));
+        }
+        if check.is_ok() {
+            // O nível mais alto com suporte vence, permitindo empilhar paredes e pilares.
+            continue;
+        }
+    }
+    let (piece, check) = chosen.expect("ao menos um nível de construção");
+
     build.preview = Some(Preview { piece, check });
     if intent.attack && check.is_ok() && inventory.consume(ItemKind::Piece(kind)) {
         commands.spawn(piece);
         // A prévia volta no próximo quadro, já considerando a peça nova.
         build.preview = None;
         sfx.write(Sfx::Build);
+    }
+}
+
+/// Seleciona continuamente a peça mais próxima do ponto mirado; Q confirma a remoção.
+fn remove_structure(
+    mut commands: Commands,
+    intent: Res<Intent>,
+    mut build: ResMut<BuildState>,
+    player: Query<&Transform, With<Player>>,
+    structures: Query<(Entity, &Structure)>,
+    mut sfx: MessageWriter<Sfx>,
+) {
+    build.remove_target = None;
+    if !build.active {
+        return;
+    }
+    let (Some(aim), Ok(player)) = (intent.aim, player.single()) else {
+        return;
+    };
+    let player_at = player.translation.xz();
+    let target = structures
+        .iter()
+        .filter_map(|(entity, piece)| {
+            let height = if piece.kind.is_upper() {
+                UPPER + piece.level as f32 * WALL_HEIGHT + 1.0
+            } else if piece.kind.is_wall() || piece.kind == PieceKind::Pillar {
+                FLOOR + piece.level as f32 * WALL_HEIGHT + WALL_HEIGHT * 0.5
+            } else {
+                FLOOR + piece.level as f32 * WALL_HEIGHT + 0.5
+            };
+            let point = aim_at_height(aim, height);
+            let delta = piece.anchor.center() - point;
+            // A tolerância acompanha o tamanho real aproximado da peça:
+            // paredes e fundações são fáceis de apontar sem exigir o centro exato.
+            let radius = match piece.kind {
+                PieceKind::Pillar => 0.9,
+                PieceKind::Door => 1.25,
+                PieceKind::Wall
+                | PieceKind::WindowWall
+                | PieceKind::Doorway
+                | PieceKind::Gable
+                | PieceKind::DoubleGable => 1.8,
+                PieceKind::Foundation
+                | PieceKind::Ceiling
+                | PieceKind::Slope
+                | PieceKind::DoubleSlope => 2.2,
+            };
+            let distance = delta.length();
+            (distance <= radius && piece.anchor.center().distance(player_at) <= BUILD_REACH)
+                .then_some((entity, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(entity, _)| entity);
+    build.remove_target = target;
+
+    if intent.remove_structure {
+        if let Some(entity) = target {
+            commands.entity(entity).despawn();
+            build.remove_target = None;
+            sfx.write(Sfx::Build);
+        }
     }
 }
 

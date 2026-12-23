@@ -17,6 +17,7 @@ struct PieceAssets {
     faded: Handle<StandardMaterial>,
     valid: Handle<StandardMaterial>,
     invalid: Handle<StandardMaterial>,
+    remove_target: Handle<StandardMaterial>,
 }
 
 #[derive(Component)]
@@ -106,26 +107,35 @@ fn model(kind: PieceKind, small: bool) -> (VoxelGrid, Vec3) {
                 } else {
                     x.min(11 - x)
                 };
-                let h = along * RISE / 12;
+                let h = if kind == PieceKind::DoubleSlope {
+                    along * RISE / 5
+                } else {
+                    along * RISE / 12
+                };
                 let color = if x % 2 == 0 { roof } else { wood };
                 g = g.fill([x, h, 0], [x + 1, h + 2, 12], color);
             }
             cell
         }
         PieceKind::Gable | PieceKind::DoubleGable => {
-            let width = if kind == PieceKind::Gable { 12 } else { 24 };
+            let width = 12;
+            // Ambos triângulos são apenas a peça de fechamento fina, sem
+            // preencher a profundidade de uma fundação.
+            let depth = 2;
             for x in 0..width {
-                let along = if kind == PieceKind::Gable && !small {
-                    x
+                // O triângulo duplo é somente o perfil triangular das duas águas.
+                let h = if kind == PieceKind::DoubleGable {
+                    x.min(width - 1 - x) * RISE / 5
+                } else if small {
+                    x.min(width - 1 - x) * RISE / 12
                 } else {
-                    x.min(width - 1 - x)
+                    x * RISE / 12
                 };
-                let h = along * RISE / 12;
                 let color = if x % 3 == 0 { wood } else { light };
-                g = g.fill([x, 0, 0], [x + 1, h + 1, 2], color);
-                g = g.fill([x, h, 0], [x + 1, h + 1, 2], dark);
+                g = g.fill([x, 0, 0], [x + 1, h + 1, depth], color);
+                g = g.fill([x, h, 0], [x + 1, h + 1, depth], dark);
             }
-            Vec3::new(width as f32 / 2.0, 0.0, 1.0)
+            Vec3::new(width as f32 / 2.0, 0.0, depth as f32 / 2.0)
         }
     };
     (g, pivot)
@@ -137,8 +147,8 @@ fn placement(piece: &Structure) -> Transform {
     let c = piece.anchor.center();
     let y = match piece.kind {
         PieceKind::Foundation => 0.0,
-        k if k.is_upper() => UPPER,
-        _ => FLOOR,
+        k if k.is_upper() => UPPER + piece.level as f32 * WALL_HEIGHT,
+        _ => FLOOR + piece.level as f32 * WALL_HEIGHT,
     };
     let mut t = Transform::from_xyz(c.x, y, c.y).with_rotation(Quat::from_rotation_y(piece.yaw()));
     if piece.kind == PieceKind::Door {
@@ -184,6 +194,7 @@ fn setup(
         faded: material(Color::srgba(1.0, 1.0, 1.0, 0.28)),
         valid: material(Color::srgba(0.4, 1.0, 0.5, 0.55)),
         invalid: material(Color::srgba(1.0, 0.25, 0.2, 0.55)),
+        remove_target: material(Color::srgb(1.0, 0.12, 0.08)),
     });
 }
 
@@ -253,12 +264,18 @@ fn fade(
     build: Res<BuildState>,
     assets: Res<PieceAssets>,
     player: Query<&Transform, With<Player>>,
-    mut pieces: Query<(&Structure, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut pieces: Query<(Entity, &Structure, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
     let Ok(player) = player.single() else {
         return;
     };
-    for (piece, mut material) in &mut pieces {
+    for (entity, piece, mut material) in &mut pieces {
+        if build.active && build.remove_target == Some(entity) {
+            if material.0 != assets.remove_target {
+                material.0 = assets.remove_target.clone();
+            }
+            continue;
+        }
         let delta = piece.anchor.center() - player.translation.xz();
         let near = delta.length() < 4.5;
         let hides = !build.active
