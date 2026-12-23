@@ -1,0 +1,13 @@
+# Rust / Cargo build artifacts
+/target/
+
+# Rust temporary files
+**/*.rs.bk
+*.pdb
+
+# Local environment and editor files
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
