@@ -1,6 +1,11 @@
 use bevy::prelude::*;
 
-use crate::{common::*, config::*, player::Player};
+use crate::{
+    building::{self, Structure},
+    common::*,
+    config::*,
+    player::Player,
+};
 
 #[derive(Component, Default)]
 pub struct Enemy {
@@ -56,7 +61,9 @@ fn think(
     mut enemies: Query<(&mut Enemy, &mut Transform, &mut Facing, &Reaction), Without<Dead>>,
     mut hits: MessageWriter<Hit>,
     mut sfx: MessageWriter<Sfx>,
+    structures: Query<&Structure>,
 ) {
+    let walls = building::solids(&structures);
     let Ok((target, player_at, player_dead)) = player.single() else {
         return;
     };
@@ -80,7 +87,11 @@ fn think(
             // O dano sai uma única vez, no quadro que cruza o instante do impacto.
             if t < ENEMY_IMPACT && now >= ENEMY_IMPACT {
                 sfx.write(Sfx::Swing);
-                if !player_dead && distance <= ENEMY_RANGE + 0.4 && facing.0.dot(dir) > 0.4 {
+                if !player_dead
+                    && distance <= ENEMY_RANGE + 0.4
+                    && facing.0.dot(dir) > 0.4
+                    && !building::blocked(transform.translation, player_at.translation, &walls)
+                {
                     hits.write(Hit {
                         target,
                         amount: ENEMY_DAMAGE,

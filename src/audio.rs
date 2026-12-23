@@ -56,6 +56,7 @@ fn setup(mut commands: Commands, mut assets: ResMut<Assets<AudioSource>>) {
         (Sfx::Death, synth(220.0, 45.0, 0.6, 0.2)),
         (Sfx::LevelUp, synth(400.0, 1200.0, 0.7, 0.0)),
         (Sfx::Potion, synth(600.0, 900.0, 0.25, 0.0)),
+        (Sfx::Build, synth(180.0, 90.0, 0.15, 0.5)),
     ];
     let handles = sounds
         .into_iter()

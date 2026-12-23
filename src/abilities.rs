@@ -2,6 +2,7 @@
 use bevy::prelude::*;
 
 use crate::{
+    building::{self, BuildState, Structure},
     combat::aim_direction,
     common::*,
     config::*,
@@ -64,6 +65,8 @@ pub fn use_abilities(
     time: Res<Time>,
     intent: Res<Intent>,
     progression: Res<Progression>,
+    build: Res<BuildState>,
+    structures: Query<&Structure>,
     mut player: Query<
         (&mut Player, &mut Abilities, &mut Transform, &mut Facing),
         (Without<Dead>, Without<Enemy>),
@@ -83,6 +86,7 @@ pub fn use_abilities(
 
     let pressed = intent.ability.iter().position(|p| *p);
     if let Some(slot) = pressed
+        && !build.active
         && player.skill.is_none()
         && abilities.cooldown[slot] <= 0.0
     {
@@ -115,12 +119,15 @@ pub fn use_abilities(
     let step = dt.min(skill.duration() - skill.time).max(0.0);
     skill.time += dt;
     let power = progression.damage_multiplier();
+    let walls = building::solids(&structures);
     match skill.kind {
         SkillKind::Dash => {
             let start = transform.translation;
             let limit = ARENA_HALF - BODY_RADIUS;
-            let end = (start + skill.dir * DASH_SPEED * step)
+            let wanted = (start + skill.dir * DASH_SPEED * step)
                 .clamp(Vec3::new(-limit, 0.0, -limit), Vec3::new(limit, 0.0, limit));
+            let at = building::sweep(start.xz(), wanted.xz(), BODY_RADIUS, &walls);
+            let end = Vec3::new(at.x, start.y, at.y);
             transform.translation = end;
             fx.write(Fx::Afterimage { pos: start });
             // Hitbox ao longo de todo o trecho percorrido no quadro.
@@ -133,7 +140,9 @@ pub fn use_abilities(
                     let t = (target.translation - start).dot(line) / line.length_squared();
                     start + line * t.clamp(0.0, 1.0)
                 };
-                if !skill.hits.contains(&enemy) && flat_distance(closest, target.translation) < 1.2
+                if !skill.hits.contains(&enemy)
+                    && flat_distance(closest, target.translation) < 1.2
+                    && !building::blocked(closest, target.translation, &walls)
                 {
                     skill.hits.push(enemy);
                     hits.write(Hit {
@@ -155,7 +164,9 @@ pub fn use_abilities(
             });
             sfx.write(Sfx::Slam);
             for (enemy, target) in &enemies {
-                if flat_distance(pos, target.translation) <= SLAM_RADIUS + BODY_RADIUS {
+                if flat_distance(pos, target.translation) <= SLAM_RADIUS + BODY_RADIUS
+                    && !building::blocked(pos, target.translation, &walls)
+                {
                     hits.write(Hit {
                         target: enemy,
                         amount: SLAM_DAMAGE * power,
@@ -194,14 +205,20 @@ fn move_bolts(
     enemies: Query<(Entity, &Transform), (With<Enemy>, Without<Dead>)>,
     mut hits: MessageWriter<Hit>,
     mut fx: MessageWriter<Fx>,
+    structures: Query<&Structure>,
 ) {
     let dt = time.delta_secs();
+    let walls = building::solids(&structures);
     for (entity, mut bolt, mut transform) in &mut bolts {
         let travel = BOLT_SPEED * dt.min(bolt.life);
         // Subpassos evitam atravessar o alvo num quadro lento.
         let steps = (travel / 0.4).ceil().max(1.0) as u32;
         for _ in 0..steps {
             transform.translation += bolt.dir * travel / steps as f32;
+            if walls.iter().any(|r| r.contains(transform.translation.xz())) {
+                bolt.life = 0.0;
+                break;
+            }
             for (enemy, target) in &enemies {
                 if !bolt.hits.contains(&enemy)
                     && flat_distance(transform.translation, target.translation) < 0.9

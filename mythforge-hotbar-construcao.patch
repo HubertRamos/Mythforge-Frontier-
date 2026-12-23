@@ -1,0 +1,2918 @@
+From e338e83040194f2c56dc44ed8b5a6e2b8cd671ee Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 18:44:16 +0000
+Subject: [PATCH] =?UTF-8?q?Hotbar=20de=207=20slots,=20espada,=20novo=20HUD?=
+ =?UTF-8?q?=20e=20sistema=20de=20constru=C3=A7=C3=A3o=20voxel?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ README.md            |  23 +-
+ src/abilities.rs     |  23 +-
+ src/animation.rs     |  30 ++-
+ src/audio.rs         |   1 +
+ src/building.rs      | 595 +++++++++++++++++++++++++++++++++++++++++++
+ src/building_view.rs | 273 ++++++++++++++++++++
+ src/combat.rs        |  54 +++-
+ src/common.rs        |   1 +
+ src/config.rs        |   6 +
+ src/enemy.rs         |  15 +-
+ src/inventory.rs     | 110 +++++++-
+ src/lib.rs           |   4 +
+ src/player.rs        |  64 ++++-
+ src/ui.rs            | 545 ++++++++++++++++++++++++++++++---------
+ src/voxel_models.rs  |  46 +++-
+ tests/building.rs    | 376 +++++++++++++++++++++++++++
+ 16 files changed, 2003 insertions(+), 163 deletions(-)
+ create mode 100644 src/building.rs
+ create mode 100644 src/building_view.rs
+ create mode 100644 tests/building.rs
+
+diff --git a/README.md b/README.md
+index 6dd39da..37aa8cd 100644
+--- a/README.md
++++ b/README.md
+@@ -25,11 +25,14 @@ A primeira compilação demora alguns minutos.
+ | Tecla | Ação |
+ |---|---|
+ | WASD | Mover |
+-| Botão esquerdo | Combo: soco, soco, chute (mira no cursor) |
++| Botão esquerdo | Combo do item em uso (espada: corte, revés, estocada; senão soco, cruzado, chute). No modo construtor, posiciona a peça |
+ | Z | Investida: avança, fere quem estiver no caminho e fica invulnerável (4 s) |
+ | X | Onda Sísmica: dano em área, empurra e interrompe (8 s) |
+ | C | Lança Arcana: projétil que atravessa e deixa lento (6 s) |
+-| 1, 2, 3 | Usar o item dos três primeiros slots |
++| 1 a 6 | Selecionar o slot (consumíveis são usados); no modo construtor, escolher a peça |
++| 7 | Entrar no modo construtor / sair |
++| R | Girar a peça (modo construtor) |
++| F | Abrir ou fechar a porta próxima |
+ | E | Abrir/fechar inventário (pausa o jogo) |
+ | Esc | Fechar inventário |
+ | R | Reiniciar depois de morrer (mantém nível e itens) |
+@@ -37,6 +40,17 @@ A primeira compilação demora alguns minutos.
+ O inimigo dá 60 de EXP e 1 poção, e reaparece após 5 s. O nível `n` pede `100 × n` de EXP
+ e cada nível dá +10 de vida e +10% de dano.
+ 
++## Construção
++
++Tecla 7 ativa o modo construtor (sem ataques nem habilidades). Os slots 1 a 6 passam a
++mostrar peças; para trocar, abra o inventário (E) e leve uma peça até a fileira de
++construção. A prévia fica verde quando a posição é válida e vermelha quando não é, com o
++motivo acima da hotbar. Cada peça posta sai do inventário.
++
++- Fundações vão no chão, em grade de 3 m. Pilares e paredes exigem fundação.
++- A porta exige um batente. Tetos exigem parede ou pilar (ou um teto vizinho apoiado).
++- O triângulo se ajusta à ponta do teto `/\`; coloque o teto antes dele.
++
+ ## Organização
+ 
+ | Arquivo (`src/`) | Responsabilidade |
+@@ -44,6 +58,7 @@ e cada nível dá +10 de vida e +10% de dano.
+ | `config.rs` | Todo o balanceamento |
+ | `player.rs`, `combat.rs`, `abilities.rs`, `enemy.rs` | Regras de jogo |
+ | `progression.rs`, `inventory.rs` | EXP, níveis e itens |
++| `building.rs`, `building_view.rs` | Encaixe e regras de construção; malhas e prévia |
+ | `voxel_models.rs`, `animation.rs`, `arena.rs`, `camera.rs` | Cena 3D |
+ | `ui.rs`, `effects.rs`, `audio.rs` | HUD, efeitos e som |
+ 
+@@ -56,7 +71,9 @@ e cada parte do corpo é uma única malha só com as faces visíveis.
+ 
+ ## Limitações conhecidas
+ 
+-- Um inimigo por vez, sem desvio de obstáculos (a arena é livre).
++- Um inimigo por vez, sem desvio de obstáculos (ele desliza nas paredes, mas não contorna).
++- Construção com um só andar, sem demolir peças nem repor estoque.
++- Não há ferramentas; a única arma é a Espada de Ferro.
+ - Nada é salvo entre execuções.
+ - Sem menu, pausa dedicada, controle (gamepad) ou remapeamento de teclas.
+ - Cristal, minério e runa são itens de teste, sem uso.
+diff --git a/src/abilities.rs b/src/abilities.rs
+index 03115ce..a292fd6 100644
+--- a/src/abilities.rs
++++ b/src/abilities.rs
+@@ -2,6 +2,7 @@
+ use bevy::prelude::*;
+ 
+ use crate::{
++    building::{self, BuildState, Structure},
+     combat::aim_direction,
+     common::*,
+     config::*,
+@@ -64,6 +65,8 @@ pub fn use_abilities(
+     time: Res<Time>,
+     intent: Res<Intent>,
+     progression: Res<Progression>,
++    build: Res<BuildState>,
++    structures: Query<&Structure>,
+     mut player: Query<
+         (&mut Player, &mut Abilities, &mut Transform, &mut Facing),
+         (Without<Dead>, Without<Enemy>),
+@@ -83,6 +86,7 @@ pub fn use_abilities(
+ 
+     let pressed = intent.ability.iter().position(|p| *p);
+     if let Some(slot) = pressed
++        && !build.active
+         && player.skill.is_none()
+         && abilities.cooldown[slot] <= 0.0
+     {
+@@ -115,12 +119,15 @@ pub fn use_abilities(
+     let step = dt.min(skill.duration() - skill.time).max(0.0);
+     skill.time += dt;
+     let power = progression.damage_multiplier();
++    let walls = building::solids(&structures);
+     match skill.kind {
+         SkillKind::Dash => {
+             let start = transform.translation;
+             let limit = ARENA_HALF - BODY_RADIUS;
+-            let end = (start + skill.dir * DASH_SPEED * step)
++            let wanted = (start + skill.dir * DASH_SPEED * step)
+                 .clamp(Vec3::new(-limit, 0.0, -limit), Vec3::new(limit, 0.0, limit));
++            let at = building::sweep(start.xz(), wanted.xz(), BODY_RADIUS, &walls);
++            let end = Vec3::new(at.x, start.y, at.y);
+             transform.translation = end;
+             fx.write(Fx::Afterimage { pos: start });
+             // Hitbox ao longo de todo o trecho percorrido no quadro.
+@@ -133,7 +140,9 @@ pub fn use_abilities(
+                     let t = (target.translation - start).dot(line) / line.length_squared();
+                     start + line * t.clamp(0.0, 1.0)
+                 };
+-                if !skill.hits.contains(&enemy) && flat_distance(closest, target.translation) < 1.2
++                if !skill.hits.contains(&enemy)
++                    && flat_distance(closest, target.translation) < 1.2
++                    && !building::blocked(closest, target.translation, &walls)
+                 {
+                     skill.hits.push(enemy);
+                     hits.write(Hit {
+@@ -155,7 +164,9 @@ pub fn use_abilities(
+             });
+             sfx.write(Sfx::Slam);
+             for (enemy, target) in &enemies {
+-                if flat_distance(pos, target.translation) <= SLAM_RADIUS + BODY_RADIUS {
++                if flat_distance(pos, target.translation) <= SLAM_RADIUS + BODY_RADIUS
++                    && !building::blocked(pos, target.translation, &walls)
++                {
+                     hits.write(Hit {
+                         target: enemy,
+                         amount: SLAM_DAMAGE * power,
+@@ -194,14 +205,20 @@ fn move_bolts(
+     enemies: Query<(Entity, &Transform), (With<Enemy>, Without<Dead>)>,
+     mut hits: MessageWriter<Hit>,
+     mut fx: MessageWriter<Fx>,
++    structures: Query<&Structure>,
+ ) {
+     let dt = time.delta_secs();
++    let walls = building::solids(&structures);
+     for (entity, mut bolt, mut transform) in &mut bolts {
+         let travel = BOLT_SPEED * dt.min(bolt.life);
+         // Subpassos evitam atravessar o alvo num quadro lento.
+         let steps = (travel / 0.4).ceil().max(1.0) as u32;
+         for _ in 0..steps {
+             transform.translation += bolt.dir * travel / steps as f32;
++            if walls.iter().any(|r| r.contains(transform.translation.xz())) {
++                bolt.life = 0.0;
++                break;
++            }
+             for (enemy, target) in &enemies {
+                 if !bolt.hits.contains(&enemy)
+                     && flat_distance(transform.translation, target.translation) < 0.9
+diff --git a/src/animation.rs b/src/animation.rs
+index f870625..3438e97 100644
+--- a/src/animation.rs
++++ b/src/animation.rs
+@@ -3,6 +3,7 @@ use bevy::prelude::*;
+ 
+ use crate::{
+     abilities::SkillKind,
++    combat::Weapon,
+     common::*,
+     config::*,
+     enemy::Enemy,
+@@ -96,18 +97,39 @@ fn player_pose(player: &Player, time: f32) -> Pose {
+             }
+         }
+     } else if let Some(swing) = &player.combo.current {
+-        let def = COMBO[swing.step];
++        let def = player.combo.weapon.attacks()[swing.step];
+         let (w, s) = envelope(swing.time, def.active, def.duration);
+-        match swing.step {
++        match (player.combo.weapon, swing.step) {
++            // Corte: da direita para a esquerda.
++            (Weapon::Sword, 0) => {
++                p.arm_r = Vec3::new(-1.5 * (w + s), -1.1 * w + 1.0 * s, 0.0);
++                p.torso.y = -0.5 * w + 0.6 * s;
++                p.offset.z = 0.2 * s;
++            }
++            // Revés: da esquerda para a direita.
++            (Weapon::Sword, 1) => {
++                p.arm_r = Vec3::new(-1.5 * (w + s), 1.0 * w - 1.1 * s, 0.0);
++                p.torso.y = 0.6 * w - 0.6 * s;
++                p.offset.z = 0.3 * s;
++            }
++            // Estocada com passo à frente.
++            (Weapon::Sword, _) => {
++                p.arm_r.x = 0.5 * w - 1.55 * s;
++                p.torso.y = -0.6 * w + 0.3 * s;
++                p.body.x = 0.3 * s;
++                p.leg_r.x = -0.7 * s;
++                p.leg_l.x = 0.5 * s;
++                p.offset.z = 0.5 * s;
++            }
+             // Soco direto de direita.
+-            0 => {
++            (_, 0) => {
+                 p.arm_r.x = 0.7 * w - 1.6 * s;
+                 p.arm_l.x = -0.9;
+                 p.torso.y = -0.4 * w + 0.45 * s;
+                 p.offset.z = 0.2 * s;
+             }
+             // Cruzado de esquerda com giro do tronco.
+-            1 => {
++            (_, 1) => {
+                 p.arm_l.x = 0.4 * w - 1.6 * s;
+                 p.arm_l.z = 0.9 * w - 0.5 * s;
+                 p.arm_r.x = -0.9;
+diff --git a/src/audio.rs b/src/audio.rs
+index 7277327..73dd8ab 100644
+--- a/src/audio.rs
++++ b/src/audio.rs
+@@ -56,6 +56,7 @@ fn setup(mut commands: Commands, mut assets: ResMut<Assets<AudioSource>>) {
+         (Sfx::Death, synth(220.0, 45.0, 0.6, 0.2)),
+         (Sfx::LevelUp, synth(400.0, 1200.0, 0.7, 0.0)),
+         (Sfx::Potion, synth(600.0, 900.0, 0.25, 0.0)),
++        (Sfx::Build, synth(180.0, 90.0, 0.15, 0.5)),
+     ];
+     let handles = sounds
+         .into_iter()
+diff --git a/src/building.rs b/src/building.rs
+new file mode 100644
+index 0000000..49a53d2
+--- /dev/null
++++ b/src/building.rs
+@@ -0,0 +1,595 @@
++//! Construção modular: grade, encaixes, validação, colisão e consumo de peças.
++use bevy::prelude::*;
++
++use crate::{
++    common::*,
++    config::BODY_RADIUS,
++    inventory::{Inventory, ItemKind},
++    player::{Intent, Player},
++};
++
++/// Lado de uma fundação, em metros (12 voxels de 0,25).
++pub const CELL: f32 = 3.0;
++pub const FLOOR: f32 = 0.25;
++pub const WALL_HEIGHT: f32 = 3.0;
++/// Altura em que tetos e triângulos se apoiam.
++pub const UPPER: f32 = FLOOR + WALL_HEIGHT;
++pub const BUILD_REACH: f32 = 9.0;
++pub const DOOR_REACH: f32 = 2.4;
++/// Metade da largura do vão da porta.
++const OPENING: f32 = 0.75;
++const HALF_THICK: f32 = 0.25;
++/// Células válidas em cada eixo (a arena vai de -12 a 12 m).
++const CELLS: std::ops::Range<i32> = -4..4;
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
++pub enum PieceKind {
++    Foundation,
++    Pillar,
++    Wall,
++    WindowWall,
++    Doorway,
++    Door,
++    Ceiling,
++    Slope,
++    DoubleSlope,
++    Gable,
++    DoubleGable,
++}
++
++impl PieceKind {
++    pub const ALL: [PieceKind; 11] = [
++        Self::Foundation,
++        Self::Pillar,
++        Self::Wall,
++        Self::WindowWall,
++        Self::Doorway,
++        Self::Door,
++        Self::Ceiling,
++        Self::Slope,
++        Self::DoubleSlope,
++        Self::Gable,
++        Self::DoubleGable,
++    ];
++
++    pub fn name(self) -> &'static str {
++        match self {
++            Self::Foundation => "Fundação",
++            Self::Pillar => "Pilar",
++            Self::Wall => "Parede",
++            Self::WindowWall => "Parede com Janela",
++            Self::Doorway => "Batente de Porta",
++            Self::Door => "Porta",
++            Self::Ceiling => "Teto Reto",
++            Self::Slope => "Teto Inclinado /",
++            Self::DoubleSlope => "Teto Duplo /\\",
++            Self::Gable => "Triângulo de Telhado",
++            Self::DoubleGable => "Triângulo Duplo",
++        }
++    }
++
++    pub fn is_wall(self) -> bool {
++        matches!(self, Self::Wall | Self::WindowWall | Self::Doorway)
++    }
++    /// Teto ou telhado (ocupa uma célula no nível de cima).
++    pub fn is_roof(self) -> bool {
++        matches!(self, Self::Ceiling | Self::Slope | Self::DoubleSlope)
++    }
++    pub fn is_upper(self) -> bool {
++        self.is_roof() || matches!(self, Self::Gable | Self::DoubleGable)
++    }
++}
++
++/// Eixo ao longo do qual uma aresta da grade corre.
++#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
++pub enum Axis {
++    X,
++    Z,
++}
++
++impl Axis {
++    fn step(self) -> IVec2 {
++        match self {
++            Self::X => IVec2::X,
++            Self::Z => IVec2::Y,
++        }
++    }
++}
++
++/// Onde a peça se encaixa. Os vetores são índices da grade (x, z).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Anchor {
++    Cell(IVec2),
++    Corner(IVec2),
++    /// Aresta que começa no vértice dado.
++    Edge(IVec2, Axis),
++    /// Duas arestas seguidas a partir do vértice dado.
++    Span(IVec2, Axis),
++}
++
++impl Anchor {
++    /// Centro da peça no plano XZ, em metros.
++    pub fn center(self) -> Vec2 {
++        match self {
++            Self::Cell(c) => (c.as_vec2() + 0.5) * CELL,
++            Self::Corner(v) => v.as_vec2() * CELL,
++            Self::Edge(v, axis) => (v.as_vec2() + axis.step().as_vec2() * 0.5) * CELL,
++            Self::Span(v, axis) => (v + axis.step()).as_vec2() * CELL,
++        }
++    }
++
++    fn edges(self) -> Vec<(IVec2, Axis)> {
++        match self {
++            Self::Edge(v, a) => vec![(v, a)],
++            Self::Span(v, a) => vec![(v, a), (v + a.step(), a)],
++            _ => Vec::new(),
++        }
++    }
++
++    fn inside_arena(self) -> bool {
++        let cell = |c: IVec2| CELLS.contains(&c.x) && CELLS.contains(&c.y);
++        let vertex = |v: IVec2| {
++            (CELLS.start..=CELLS.end).contains(&v.x) && (CELLS.start..=CELLS.end).contains(&v.y)
++        };
++        match self {
++            Self::Cell(c) => cell(c),
++            Self::Corner(v) => vertex(v),
++            _ => self
++                .edges()
++                .iter()
++                .all(|(v, a)| vertex(*v) && vertex(*v + a.step())),
++        }
++    }
++}
++
++/// Converte o ponto sob o cursor no encaixe compatível com a peça.
++pub fn snap(kind: PieceKind, point: Vec2) -> Anchor {
++    let u = point / CELL;
++    let edge = || {
++        let off = (u - u.round()).abs();
++        if off.x < off.y {
++            (IVec2::new(u.x.round() as i32, u.y.floor() as i32), Axis::Z)
++        } else {
++            (IVec2::new(u.x.floor() as i32, u.y.round() as i32), Axis::X)
++        }
++    };
++    match kind {
++        PieceKind::Foundation | PieceKind::Ceiling | PieceKind::Slope | PieceKind::DoubleSlope => {
++            Anchor::Cell(u.floor().as_ivec2())
++        }
++        PieceKind::Pillar => Anchor::Corner(u.round().as_ivec2()),
++        PieceKind::DoubleGable => {
++            let (mut v, axis) = edge();
++            match axis {
++                Axis::X => v.x = u.x.round() as i32 - 1,
++                Axis::Z => v.y = u.y.round() as i32 - 1,
++            }
++            Anchor::Span(v, axis)
++        }
++        _ => {
++            let (v, axis) = edge();
++            Anchor::Edge(v, axis)
++        }
++    }
++}
++
++/// A câmera isométrica olha na direção (-1,-1,-1): o ponto do chão sob o cursor
++/// deslocado em (h, h) é o ponto do plano de altura `h` sob o mesmo cursor.
++pub fn aim_at_height(ground: Vec3, height: f32) -> Vec2 {
++    ground.xz() + Vec2::splat(height)
++}
++
++#[derive(Component, Clone, Copy, PartialEq, Debug)]
++pub struct Structure {
++    pub kind: PieceKind,
++    pub anchor: Anchor,
++    /// Quartos de volta.
++    pub rot: u8,
++    /// Só para portas.
++    pub open: bool,
++    /// Triângulo pequeno, que fecha a ponta de um teto /\.
++    pub small: bool,
++}
++
++impl Structure {
++    pub fn new(kind: PieceKind, anchor: Anchor, rot: u8) -> Self {
++        Self {
++            kind,
++            anchor,
++            rot,
++            open: false,
++            small: false,
++        }
++    }
++
++    pub fn yaw(&self) -> f32 {
++        use std::f32::consts::{FRAC_PI_2, PI};
++        match self.anchor {
++            Anchor::Edge(_, axis) | Anchor::Span(_, axis) => {
++                let base = if axis == Axis::Z { -FRAC_PI_2 } else { 0.0 };
++                base + PI * f32::from(self.rot % 2)
++            }
++            _ => -FRAC_PI_2 * f32::from(self.rot),
++        }
++    }
++
++    /// Caixas (plano XZ) que bloqueiam corpos, golpes e projéteis no térreo.
++    pub fn solids(&self) -> Vec<Rect> {
++        let c = self.anchor.center();
++        let along = |axis: Axis, from: f32, to: f32| {
++            let (a, t) = (axis.step().as_vec2(), Vec2::splat(HALF_THICK));
++            let t = t * (Vec2::ONE - a);
++            Rect::from_corners(c + a * from - t, c + a * to + t)
++        };
++        let half = CELL / 2.0;
++        match (self.kind, self.anchor) {
++            (PieceKind::Wall | PieceKind::WindowWall, Anchor::Edge(_, a)) => {
++                vec![along(a, -half, half)]
++            }
++            (PieceKind::Doorway, Anchor::Edge(_, a)) => {
++                vec![along(a, -half, -OPENING), along(a, OPENING, half)]
++            }
++            (PieceKind::Door, Anchor::Edge(_, a)) if !self.open => {
++                vec![along(a, -OPENING, OPENING)]
++            }
++            (PieceKind::Pillar, _) => {
++                vec![Rect::from_center_half_size(c, Vec2::splat(HALF_THICK))]
++            }
++            _ => Vec::new(),
++        }
++    }
++}
++
++pub fn solids<'a>(structures: impl IntoIterator<Item = &'a Structure>) -> Vec<Rect> {
++    structures.into_iter().flat_map(Structure::solids).collect()
++}
++
++/// Empurra um círculo para fora das caixas.
++fn push_out(mut p: Vec2, radius: f32, rects: &[Rect]) -> Vec2 {
++    for _ in 0..2 {
++        for r in rects {
++            let closest = p.clamp(r.min, r.max);
++            let delta = p - closest;
++            if delta == Vec2::ZERO {
++                // Centro dentro da caixa: sai pelo lado mais próximo.
++                let exits = [
++                    (p.x - r.min.x, Vec2::NEG_X),
++                    (r.max.x - p.x, Vec2::X),
++                    (p.y - r.min.y, Vec2::NEG_Y),
++                    (r.max.y - p.y, Vec2::Y),
++                ];
++                let (depth, dir) = exits
++                    .into_iter()
++                    .min_by(|a, b| a.0.total_cmp(&b.0))
++                    .unwrap_or((0.0, Vec2::X));
++                p += dir * (depth + radius);
++            } else if delta.length_squared() < radius * radius {
++                p = closest + delta.normalize() * radius;
++            }
++        }
++    }
++    p
++}
++
++/// Move em passos curtos, deslizando nas caixas: nem a investida atravessa paredes.
++pub fn sweep(from: Vec2, to: Vec2, radius: f32, rects: &[Rect]) -> Vec2 {
++    if rects.is_empty() {
++        return to;
++    }
++    let steps = (from.distance(to) / 0.2).ceil().max(1.0);
++    let delta = (to - from) / steps;
++    let mut p = from;
++    for _ in 0..steps as u32 {
++        p = push_out(p + delta, radius, rects);
++    }
++    p
++}
++
++/// Há parede entre os dois pontos?
++pub fn blocked(from: Vec3, to: Vec3, rects: &[Rect]) -> bool {
++    if rects.is_empty() {
++        return false;
++    }
++    let (a, b) = (from.xz(), to.xz());
++    let steps = (a.distance(b) / 0.1).ceil().max(1.0) as u32;
++    (0..=steps).any(|i| {
++        let p = a.lerp(b, i as f32 / steps as f32);
++        rects.iter().any(|r| r.contains(p))
++    })
++}
++
++pub fn floor_height(at: Vec3, structures: &[Structure]) -> f32 {
++    let cell = Anchor::Cell((at.xz() / CELL).floor().as_ivec2());
++    let on = structures
++        .iter()
++        .any(|s| s.kind == PieceKind::Foundation && s.anchor == cell);
++    if on { FLOOR } else { 0.0 }
++}
++
++fn foundation_at(cell: IVec2, all: &[Structure]) -> bool {
++    all.iter()
++        .any(|s| s.kind == PieceKind::Foundation && s.anchor == Anchor::Cell(cell))
++}
++
++fn wall_on(edge: (IVec2, Axis), all: &[Structure]) -> bool {
++    all.iter()
++        .any(|s| s.kind.is_wall() && s.anchor == Anchor::Edge(edge.0, edge.1))
++}
++
++/// Células dos dois lados de uma aresta.
++fn beside((v, axis): (IVec2, Axis)) -> [IVec2; 2] {
++    let normal = match axis {
++        Axis::X => IVec2::Y,
++        Axis::Z => IVec2::X,
++    };
++    [v, v - normal]
++}
++
++/// Célula com parede numa borda ou pilar num canto.
++fn held(cell: IVec2, all: &[Structure]) -> bool {
++    let edges = [
++        (cell, Axis::X),
++        (cell + IVec2::Y, Axis::X),
++        (cell, Axis::Z),
++        (cell + IVec2::X, Axis::Z),
++    ];
++    let corners = [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE];
++    edges.into_iter().any(|e| wall_on(e, all))
++        || corners.into_iter().any(|c| {
++            all.iter()
++                .any(|s| s.kind == PieceKind::Pillar && s.anchor == Anchor::Corner(cell + c))
++        })
++}
++
++fn roof_at(cell: IVec2, all: &[Structure]) -> Option<&Structure> {
++    all.iter()
++        .find(|s| s.kind.is_roof() && s.anchor == Anchor::Cell(cell))
++}
++
++/// Há um teto /\ cuja ponta cai nesta aresta?
++pub fn needs_small_gable(anchor: Anchor, all: &[Structure]) -> bool {
++    let Anchor::Edge(v, axis) = anchor else {
++        return false;
++    };
++    // Cumeeira em Z (rot par) tem pontas em arestas X, e vice-versa.
++    let ends = if axis == Axis::X { 0 } else { 1 };
++    beside((v, axis)).into_iter().any(|c| {
++        roof_at(c, all).is_some_and(|s| s.kind == PieceKind::DoubleSlope && s.rot % 2 == ends)
++    })
++}
++
++/// Regras de encaixe. `bodies` são as posições de jogador e inimigos.
++pub fn validate(piece: &Structure, all: &[Structure], bodies: &[Vec3]) -> Result<(), &'static str> {
++    let Structure { kind, anchor, .. } = *piece;
++    if !anchor.inside_arena() {
++        return Err("Fora da arena");
++    }
++    let taken = all.iter().any(|s| {
++        if kind.is_roof() {
++            return s.kind.is_roof() && s.anchor == anchor;
++        }
++        if matches!(kind, PieceKind::Gable | PieceKind::DoubleGable) {
++            return matches!(s.kind, PieceKind::Gable | PieceKind::DoubleGable)
++                && s.anchor.edges().iter().any(|e| anchor.edges().contains(e));
++        }
++        if kind.is_wall() {
++            return s.kind.is_wall() && s.anchor == anchor;
++        }
++        s.kind == kind && s.anchor == anchor
++    });
++    if taken {
++        return Err("Espaço ocupado");
++    }
++    let supported = match (kind, anchor) {
++        (PieceKind::Foundation, _) => true,
++        (PieceKind::Pillar, Anchor::Corner(v)) => [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE]
++            .into_iter()
++            .any(|c| foundation_at(v - c, all)),
++        (PieceKind::Door, Anchor::Edge(v, a)) => all
++            .iter()
++            .any(|s| s.kind == PieceKind::Doorway && s.anchor == Anchor::Edge(v, a)),
++        (PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway, Anchor::Edge(v, a)) => {
++            beside((v, a)).into_iter().any(|c| foundation_at(c, all))
++        }
++        (_, Anchor::Cell(c)) => {
++            held(c, all)
++                || [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y]
++                    .into_iter()
++                    .any(|d| roof_at(c + d, all).is_some() && held(c + d, all))
++        }
++        _ => anchor
++            .edges()
++            .into_iter()
++            .all(|e| wall_on(e, all) || beside(e).into_iter().any(|c| roof_at(c, all).is_some())),
++    };
++    if !supported {
++        return Err(match kind {
++            PieceKind::Door => "Precisa de um batente",
++            PieceKind::Pillar => "Precisa de uma fundação",
++            k if k.is_upper() => "Sem sustentação",
++            _ => "Precisa de uma fundação",
++        });
++    }
++    let areas = match (kind, anchor) {
++        (PieceKind::Foundation, _) => vec![Rect::from_center_half_size(
++            anchor.center(),
++            Vec2::splat(CELL / 2.0),
++        )],
++        _ => piece.solids(),
++    };
++    let inside = |b: &Vec3| {
++        areas
++            .iter()
++            .any(|r| b.xz().distance(b.xz().clamp(r.min, r.max)) < BODY_RADIUS)
++    };
++    if bodies.iter().any(inside) {
++        return Err("Há alguém no caminho");
++    }
++    Ok(())
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct Preview {
++    pub piece: Structure,
++    pub check: Result<(), &'static str>,
++}
++
++/// Estado do modo construtor. A hotbar de construção só guarda o tipo da peça:
++/// a quantidade continua no inventário.
++#[derive(Resource)]
++pub struct BuildState {
++    pub active: bool,
++    pub selected: usize,
++    pub rot: u8,
++    pub bar: [Option<PieceKind>; 6],
++    pub preview: Option<Preview>,
++}
++
++impl Default for BuildState {
++    fn default() -> Self {
++        use PieceKind::*;
++        Self {
++            active: false,
++            selected: 0,
++            rot: 0,
++            bar: [Foundation, Wall, WindowWall, Doorway, Door, Ceiling].map(Some),
++            preview: None,
++        }
++    }
++}
++
++impl BuildState {
++    /// Coloca uma peça num slot de construção, trocando se ela já estiver em outro.
++    pub fn assign(&mut self, slot: usize, kind: PieceKind) {
++        if let Some(other) = self.bar.iter().position(|k| *k == Some(kind)) {
++            self.bar[other] = self.bar[slot];
++        }
++        self.bar[slot] = Some(kind);
++    }
++
++    pub fn piece(&self) -> Option<PieceKind> {
++        self.bar[self.selected]
++    }
++}
++
++pub fn not_building(build: Res<BuildState>) -> bool {
++    !build.active
++}
++
++pub fn plugin(app: &mut App) {
++    app.init_resource::<BuildState>().add_systems(
++        Update,
++        (mode, place, doors)
++            .chain()
++            .in_set(GameSet::Act)
++            .before(crate::inventory::use_item),
++    );
++}
++
++/// Tecla 7 alterna o modo; 1 a 6 escolhem a peça; R gira.
++fn mode(
++    intent: Res<Intent>,
++    mut build: ResMut<BuildState>,
++    mut player: Query<(&mut Player, Has<Dead>)>,
++) {
++    let Ok((mut player, dead)) = player.single_mut() else {
++        return;
++    };
++    if dead {
++        build.active = false;
++    } else if intent.toggle_build {
++        build.active = !build.active;
++        player.combo.cancel();
++    }
++    if !build.active {
++        build.preview = None;
++        return;
++    }
++    if let Some(slot) = intent.use_slot {
++        build.selected = slot;
++    }
++    if intent.rotate {
++        build.rot = (build.rot + 1) % 4;
++    }
++}
++
++fn place(
++    mut commands: Commands,
++    intent: Res<Intent>,
++    mut build: ResMut<BuildState>,
++    mut inventory: ResMut<Inventory>,
++    structures: Query<&Structure>,
++    player: Query<&Transform, With<Player>>,
++    bodies: Query<&Transform, (With<Health>, Without<Dead>)>,
++    mut sfx: MessageWriter<Sfx>,
++) {
++    build.preview = None;
++    let (true, Some(kind), Some(aim), Ok(player)) =
++        (build.active, build.piece(), intent.aim, player.single())
++    else {
++        return;
++    };
++    let all: Vec<Structure> = structures.iter().copied().collect();
++    let height = if kind.is_upper() { UPPER } else { FLOOR };
++    let anchor = snap(kind, aim_at_height(aim, height));
++    let mut piece = Structure::new(kind, anchor, build.rot);
++    piece.small = kind == PieceKind::Gable && needs_small_gable(anchor, &all);
++    let at: Vec<Vec3> = bodies.iter().map(|t| t.translation).collect();
++    let check = if inventory.count(ItemKind::Piece(kind)) == 0 {
++        Err("Sem peças no inventário")
++    } else if anchor.inside_arena()
++        && anchor.center().distance(player.translation.xz()) > BUILD_REACH
++    {
++        Err("Longe demais")
++    } else {
++        validate(&piece, &all, &at)
++    };
++    build.preview = Some(Preview { piece, check });
++    if intent.attack && check.is_ok() && inventory.consume(ItemKind::Piece(kind)) {
++        commands.spawn(piece);
++        // A prévia volta no próximo quadro, já considerando a peça nova.
++        build.preview = None;
++        sfx.write(Sfx::Build);
++    }
++}
++
++/// F abre ou fecha a porta mais próxima.
++fn doors(
++    intent: Res<Intent>,
++    player: Query<&Transform, (With<Player>, Without<Dead>)>,
++    bodies: Query<&Transform, (With<Health>, Without<Dead>)>,
++    mut structures: Query<&mut Structure>,
++    mut sfx: MessageWriter<Sfx>,
++) {
++    let (true, Ok(player)) = (intent.interact, player.single()) else {
++        return;
++    };
++    let at = player.translation.xz();
++    let nearest = structures
++        .iter_mut()
++        .filter(|s| s.kind == PieceKind::Door && s.anchor.center().distance(at) <= DOOR_REACH)
++        .min_by(|a, b| {
++            a.anchor
++                .center()
++                .distance(at)
++                .total_cmp(&b.anchor.center().distance(at))
++        });
++    let Some(mut door) = nearest else {
++        return;
++    };
++    let closed = Structure {
++        open: false,
++        ..*door
++    };
++    let in_the_way = bodies.iter().any(|b| {
++        closed.solids().iter().any(|r| {
++            let p = b.translation.xz();
++            p.distance(p.clamp(r.min, r.max)) < BODY_RADIUS
++        })
++    });
++    if door.open && in_the_way {
++        return;
++    }
++    door.open = !door.open;
++    sfx.write(Sfx::Build);
++}
+diff --git a/src/building_view.rs b/src/building_view.rs
+new file mode 100644
+index 0000000..a2eacfd
+--- /dev/null
++++ b/src/building_view.rs
+@@ -0,0 +1,273 @@
++//! Malhas voxel das peças, prévia translúcida e transparência do que esconde o jogador.
++use std::collections::HashMap;
++
++use bevy::prelude::*;
++
++use crate::{building::*, common::GameSet, player::Player, voxel_models::VoxelGrid};
++
++const VOXEL: f32 = 0.25;
++/// Subida dos telhados em voxels (2 m).
++const RISE: i32 = 8;
++
++/// Uma malha por formato, compartilhada por todas as peças iguais.
++#[derive(Resource)]
++struct PieceAssets {
++    meshes: HashMap<(PieceKind, bool), Handle<Mesh>>,
++    wood: Handle<StandardMaterial>,
++    faded: Handle<StandardMaterial>,
++    valid: Handle<StandardMaterial>,
++    invalid: Handle<StandardMaterial>,
++}
++
++#[derive(Component)]
++struct Ghost;
++
++pub fn plugin(app: &mut App) {
++    app.add_systems(Startup, setup)
++        .add_systems(Update, (attach, ghost, fade).in_set(GameSet::Visual));
++}
++
++fn model(kind: PieceKind, small: bool) -> (VoxelGrid, Vec3) {
++    let rgb = Color::srgb_u8;
++    let (light, wood, dark) = (rgb(172, 122, 72), rgb(146, 98, 54), rgb(92, 60, 34));
++    let roof = rgb(128, 72, 44);
++    let mut g = VoxelGrid::default();
++    let cell = Vec3::new(6.0, 0.0, 6.0);
++    let edge = Vec3::new(6.0, 0.0, 1.0);
++    // Tábuas horizontais com montantes nas pontas.
++    let planks = || {
++        let mut g = VoxelGrid::default();
++        for y in 0..12 {
++            let color = if y % 3 == 0 { wood } else { light };
++            g = g.fill([0, y, 0], [12, y + 1, 2], color);
++        }
++        g.fill([0, 0, 0], [1, 12, 2], dark)
++            .fill([11, 0, 0], [12, 12, 2], dark)
++            .fill([0, 11, 0], [12, 12, 2], dark)
++    };
++    let pivot = match kind {
++        PieceKind::Foundation => {
++            for x in 0..12 {
++                let color = if x % 3 == 0 { wood } else { light };
++                g = g.fill([x, 0, 0], [x + 1, 1, 12], color);
++            }
++            g = g
++                .fill([0, 0, 0], [12, 1, 1], dark)
++                .fill([0, 0, 11], [12, 1, 12], dark);
++            cell
++        }
++        PieceKind::Pillar => {
++            g = g
++                .fill([0, 0, 0], [2, 12, 2], wood)
++                .fill([0, 0, 0], [2, 1, 2], dark)
++                .fill([0, 11, 0], [2, 12, 2], dark);
++            Vec3::new(1.0, 0.0, 1.0)
++        }
++        PieceKind::Wall => {
++            g = planks();
++            edge
++        }
++        PieceKind::WindowWall => {
++            g = planks()
++                .fill([2, 3, 0], [10, 10, 2], dark)
++                .clear([3, 4, 0], [9, 9, 2])
++                .fill([5, 4, 0], [6, 9, 1], dark);
++            edge
++        }
++        PieceKind::Doorway => {
++            g = planks()
++                .fill([2, 0, 0], [10, 11, 2], dark)
++                .clear([3, 0, 0], [9, 10, 2]);
++            edge
++        }
++        PieceKind::Door => {
++            // A origem é a dobradiça.
++            for x in 0..6 {
++                let color = if x % 2 == 0 { wood } else { dark };
++                g = g.fill([x, 0, 0], [x + 1, 10, 1], color);
++            }
++            g = g
++                .fill([0, 2, 0], [6, 3, 1], dark)
++                .fill([0, 7, 0], [6, 8, 1], dark)
++                .fill([4, 5, -1], [5, 6, 2], rgb(210, 180, 90));
++            Vec3::new(0.0, 0.0, 0.5)
++        }
++        PieceKind::Ceiling => {
++            for z in 0..12 {
++                let color = if z % 3 == 0 { dark } else { wood };
++                g = g.fill([0, 0, z], [12, 1, z + 1], color);
++            }
++            cell
++        }
++        PieceKind::Slope | PieceKind::DoubleSlope => {
++            for x in 0..12 {
++                let along = if kind == PieceKind::Slope {
++                    x
++                } else {
++                    x.min(11 - x)
++                };
++                let h = along * RISE / 12;
++                let color = if x % 2 == 0 { roof } else { wood };
++                g = g.fill([x, h, 0], [x + 1, h + 2, 12], color);
++            }
++            cell
++        }
++        PieceKind::Gable | PieceKind::DoubleGable => {
++            let width = if kind == PieceKind::Gable { 12 } else { 24 };
++            for x in 0..width {
++                let along = if kind == PieceKind::Gable && !small {
++                    x
++                } else {
++                    x.min(width - 1 - x)
++                };
++                let h = along * RISE / 12;
++                let color = if x % 3 == 0 { wood } else { light };
++                g = g.fill([x, 0, 0], [x + 1, h + 1, 2], color);
++                g = g.fill([x, h, 0], [x + 1, h + 1, 2], dark);
++            }
++            Vec3::new(width as f32 / 2.0, 0.0, 1.0)
++        }
++    };
++    (g, pivot)
++}
++
++/// Posição e rotação finais de uma peça no mundo.
++fn placement(piece: &Structure) -> Transform {
++    use std::f32::consts::FRAC_PI_2;
++    let c = piece.anchor.center();
++    let y = match piece.kind {
++        PieceKind::Foundation => 0.0,
++        k if k.is_upper() => UPPER,
++        _ => FLOOR,
++    };
++    let mut t = Transform::from_xyz(c.x, y, c.y).with_rotation(Quat::from_rotation_y(piece.yaw()));
++    if piece.kind == PieceKind::Door {
++        // Dobradiça na lateral do vão; aberta gira 90°.
++        t.translation += t.rotation * Vec3::new(-0.75, 0.0, 0.0);
++        if piece.open {
++            t.rotation *= Quat::from_rotation_y(-FRAC_PI_2);
++        }
++    }
++    t
++}
++
++fn setup(
++    mut commands: Commands,
++    mut meshes: ResMut<Assets<Mesh>>,
++    mut materials: ResMut<Assets<StandardMaterial>>,
++) {
++    let mut shapes = HashMap::new();
++    let variants = PieceKind::ALL
++        .into_iter()
++        .map(|k| (k, false))
++        .chain([(PieceKind::Gable, true)]);
++    for (kind, small) in variants {
++        let (grid, pivot) = model(kind, small);
++        shapes.insert((kind, small), meshes.add(grid.mesh(VOXEL, pivot)));
++    }
++    let mut material = |base_color: Color| {
++        materials.add(StandardMaterial {
++            base_color,
++            perceptual_roughness: 1.0,
++            reflectance: 0.1,
++            alpha_mode: if base_color.alpha() < 1.0 {
++                AlphaMode::Blend
++            } else {
++                AlphaMode::Opaque
++            },
++            ..default()
++        })
++    };
++    commands.insert_resource(PieceAssets {
++        meshes: shapes,
++        wood: material(Color::WHITE),
++        faded: material(Color::srgba(1.0, 1.0, 1.0, 0.28)),
++        valid: material(Color::srgba(0.4, 1.0, 0.5, 0.55)),
++        invalid: material(Color::srgba(1.0, 0.25, 0.2, 0.55)),
++    });
++}
++
++fn attach(
++    mut commands: Commands,
++    mut pieces: Query<(Entity, Ref<Structure>, Option<&mut Transform>)>,
++    assets: Res<PieceAssets>,
++) {
++    for (entity, piece, transform) in &mut pieces {
++        if piece.is_added() {
++            commands.entity(entity).insert((
++                Mesh3d(assets.meshes[&(piece.kind, piece.small)].clone()),
++                MeshMaterial3d(assets.wood.clone()),
++                placement(&piece),
++            ));
++        } else if piece.is_changed()
++            && let Some(mut transform) = transform
++        {
++            *transform = placement(&piece);
++        }
++    }
++}
++
++fn ghost(
++    mut commands: Commands,
++    build: Res<BuildState>,
++    assets: Res<PieceAssets>,
++    mut ghost: Query<
++        (
++            &mut Mesh3d,
++            &mut MeshMaterial3d<StandardMaterial>,
++            &mut Transform,
++            &mut Visibility,
++        ),
++        With<Ghost>,
++    >,
++) {
++    let Ok((mut mesh, mut material, mut transform, mut visibility)) = ghost.single_mut() else {
++        commands.spawn((
++            Ghost,
++            Mesh3d::default(),
++            MeshMaterial3d(assets.valid.clone()),
++            Transform::default(),
++            Visibility::Hidden,
++        ));
++        return;
++    };
++    let Some(preview) = build.preview else {
++        *visibility = Visibility::Hidden;
++        return;
++    };
++    *visibility = Visibility::Inherited;
++    mesh.0 = assets.meshes[&(preview.piece.kind, preview.piece.small)].clone();
++    material.0 = if preview.check.is_ok() {
++        assets.valid.clone()
++    } else {
++        assets.invalid.clone()
++    };
++    *transform = placement(&preview.piece);
++    // Um pouco maior para não piscar sobre peças já construídas.
++    transform.scale = Vec3::splat(1.01);
++}
++
++/// Fora do modo construtor, telhados sobre o jogador e paredes entre ele e a
++/// câmera ficam translúcidos.
++fn fade(
++    build: Res<BuildState>,
++    assets: Res<PieceAssets>,
++    player: Query<&Transform, With<Player>>,
++    mut pieces: Query<(&Structure, &mut MeshMaterial3d<StandardMaterial>)>,
++) {
++    let Ok(player) = player.single() else {
++        return;
++    };
++    for (piece, mut material) in &mut pieces {
++        let delta = piece.anchor.center() - player.translation.xz();
++        let near = delta.length() < 4.5;
++        let hides = !build.active
++            && near
++            && piece.kind != PieceKind::Foundation
++            && (piece.kind.is_upper() || delta.x + delta.y > 0.3);
++        let wanted = if hides { &assets.faded } else { &assets.wood };
++        if material.0 != *wanted {
++            material.0 = wanted.clone();
++        }
++    }
++}
+diff --git a/src/combat.rs b/src/combat.rs
+index 7785734..8383c8a 100644
+--- a/src/combat.rs
++++ b/src/combat.rs
+@@ -2,13 +2,38 @@
+ use bevy::prelude::*;
+ 
+ use crate::{
++    building::{self, BuildState, Structure},
+     common::*,
+     config::*,
+     enemy::Enemy,
++    inventory::Inventory,
+     player::{Intent, Player},
+     progression::Progression,
+ };
+ 
++/// O que está na mão decide o conjunto de golpes.
++#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
++pub enum Weapon {
++    #[default]
++    Unarmed,
++    Sword,
++}
++
++impl Weapon {
++    pub fn attacks(self) -> &'static [AttackDef; 3] {
++        match self {
++            Self::Unarmed => &COMBO,
++            Self::Sword => &SWORD_COMBO,
++        }
++    }
++    pub fn attack_names(self) -> [&'static str; 3] {
++        match self {
++            Self::Unarmed => ["Soco", "Cruzado", "Chute"],
++            Self::Sword => ["Corte", "Revés", "Estocada"],
++        }
++    }
++}
++
+ pub struct Swing {
+     pub step: usize,
+     pub time: f32,
+@@ -23,6 +48,7 @@ pub struct Combo {
+     next: usize,
+     window: f32,
+     queued: usize,
++    pub weapon: Weapon,
+ }
+ 
+ impl Combo {
+@@ -54,7 +80,7 @@ impl Combo {
+         };
+         swing.time += dt;
+         let step = swing.step;
+-        if swing.time < COMBO[step].duration {
++        if swing.time < self.weapon.attacks()[step].duration {
+             return false;
+         }
+         self.current = None;
+@@ -73,7 +99,18 @@ impl Combo {
+     }
+ 
+     pub fn cancel(&mut self) {
+-        *self = Self::default();
++        *self = Self {
++            weapon: self.weapon,
++            ..Self::default()
++        };
++    }
++
++    /// Trocar de arma interrompe o combo.
++    pub fn equip(&mut self, weapon: Weapon) {
++        if self.weapon != weapon {
++            self.cancel();
++            self.weapon = weapon;
++        }
+     }
+ }
+ 
+@@ -112,7 +149,10 @@ pub fn plugin(app: &mut App) {
+ }
+ 
+ #[allow(clippy::type_complexity)]
+-fn player_attack(
++pub fn player_attack(
++    build: Res<BuildState>,
++    inventory: Res<Inventory>,
++    structures: Query<&Structure>,
+     time: Res<Time>,
+     intent: Res<Intent>,
+     progression: Res<Progression>,
+@@ -126,7 +166,8 @@ fn player_attack(
+         return;
+     };
+     let pos = transform.translation;
+-    if player.skill.is_some() {
++    player.combo.equip(inventory.weapon());
++    if build.active || player.skill.is_some() {
+         return;
+     }
+     let mut started = player.combo.tick(time.delta_secs());
+@@ -142,10 +183,12 @@ fn player_attack(
+         );
+         sfx.write(Sfx::Swing);
+     }
++    let weapon = player.combo.weapon;
+     let Some(swing) = &mut player.combo.current else {
+         return;
+     };
+-    let def = COMBO[swing.step];
++    let def = weapon.attacks()[swing.step];
++    let walls = building::solids(&structures);
+     // Testa a sobreposição do quadro inteiro para não pular a janela em FPS baixo.
+     let previous = swing.time - time.delta_secs();
+     if swing.time < def.active.0 || previous > def.active.1 {
+@@ -162,6 +205,7 @@ fn player_attack(
+     for (enemy, target) in &enemies {
+         if !swing.hits.contains(&enemy)
+             && flat_distance(center, target.translation) <= def.radius + BODY_RADIUS
++            && !building::blocked(pos, target.translation, &walls)
+         {
+             swing.hits.push(enemy);
+             hits.write(Hit {
+diff --git a/src/common.rs b/src/common.rs
+index c162b00..ec80635 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -63,6 +63,7 @@ pub enum Sfx {
+     Death,
+     LevelUp,
+     Potion,
++    Build,
+ }
+ 
+ /// Pedidos de efeito visual feitos pela lógica.
+diff --git a/src/config.rs b/src/config.rs
+index 2a1d0e6..686db5b 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -48,6 +48,12 @@ pub const COMBO: [AttackDef; 3] = [
+     attack(0.34, (0.12, 0.21), 14.0, 1.05, 0.75, 3.0, 0.20),
+     attack(0.56, (0.24, 0.36), 30.0, 1.25, 1.00, 10.0, 0.60),
+ ];
++/// Corte, revés, estocada.
++pub const SWORD_COMBO: [AttackDef; 3] = [
++    attack(0.36, (0.14, 0.23), 18.0, 1.45, 0.90, 2.5, 0.20),
++    attack(0.38, (0.14, 0.24), 20.0, 1.45, 0.90, 3.0, 0.25),
++    attack(0.52, (0.22, 0.32), 34.0, 1.90, 0.70, 8.0, 0.55),
++];
+ /// Tempo para clicar de novo depois que um golpe termina.
+ pub const COMBO_WINDOW: f32 = 0.55;
+ 
+diff --git a/src/enemy.rs b/src/enemy.rs
+index 64ce182..9d055e4 100644
+--- a/src/enemy.rs
++++ b/src/enemy.rs
+@@ -1,6 +1,11 @@
+ use bevy::prelude::*;
+ 
+-use crate::{common::*, config::*, player::Player};
++use crate::{
++    building::{self, Structure},
++    common::*,
++    config::*,
++    player::Player,
++};
+ 
+ #[derive(Component, Default)]
+ pub struct Enemy {
+@@ -56,7 +61,9 @@ fn think(
+     mut enemies: Query<(&mut Enemy, &mut Transform, &mut Facing, &Reaction), Without<Dead>>,
+     mut hits: MessageWriter<Hit>,
+     mut sfx: MessageWriter<Sfx>,
++    structures: Query<&Structure>,
+ ) {
++    let walls = building::solids(&structures);
+     let Ok((target, player_at, player_dead)) = player.single() else {
+         return;
+     };
+@@ -80,7 +87,11 @@ fn think(
+             // O dano sai uma única vez, no quadro que cruza o instante do impacto.
+             if t < ENEMY_IMPACT && now >= ENEMY_IMPACT {
+                 sfx.write(Sfx::Swing);
+-                if !player_dead && distance <= ENEMY_RANGE + 0.4 && facing.0.dot(dir) > 0.4 {
++                if !player_dead
++                    && distance <= ENEMY_RANGE + 0.4
++                    && facing.0.dot(dir) > 0.4
++                    && !building::blocked(transform.translation, player_at.translation, &walls)
++                {
+                     hits.write(Hit {
+                         target,
+                         amount: ENEMY_DAMAGE,
+diff --git a/src/inventory.rs b/src/inventory.rs
+index 7e5f41f..f3071a1 100644
+--- a/src/inventory.rs
++++ b/src/inventory.rs
+@@ -1,14 +1,16 @@
+ use bevy::prelude::*;
+ 
+ use crate::{
++    building::{BuildState, PieceKind},
++    combat::Weapon,
+     common::*,
+     player::{Intent, Player},
+ };
+ 
+ pub const COLUMNS: usize = 5;
+-pub const SLOTS: usize = 20;
+-/// Os três primeiros slots são os atalhos 1, 2 e 3.
+-pub const HOTBAR: usize = 3;
++pub const SLOTS: usize = 25;
++/// Os seis primeiros slots são os atalhos 1 a 6 (o 7 é o modo construtor).
++pub const HOTBAR: usize = 6;
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum ItemKind {
+@@ -17,17 +19,34 @@ pub enum ItemKind {
+     Crystal,
+     Iron,
+     Rune,
++    Sword,
++    Piece(PieceKind),
+ }
+ 
+ impl ItemKind {
+-    pub const ALL: [ItemKind; 5] = [
++    /// Itens comuns; as peças vêm de `PieceKind::ALL`.
++    pub const BASIC: [ItemKind; 6] = [
+         Self::Potion,
+         Self::GreatPotion,
+         Self::Crystal,
+         Self::Iron,
+         Self::Rune,
++        Self::Sword,
+     ];
+ 
++    /// Posição do ícone deste item.
++    pub fn index(self) -> usize {
++        match self {
++            Self::Piece(p) => {
++                Self::BASIC.len() + PieceKind::ALL.iter().position(|k| *k == p).unwrap_or(0)
++            }
++            other => Self::BASIC.iter().position(|k| *k == other).unwrap_or(0),
++        }
++    }
++    pub fn is_piece(self) -> bool {
++        matches!(self, Self::Piece(_))
++    }
++
+     pub fn name(self) -> &'static str {
+         match self {
+             Self::Potion => "Poção",
+@@ -35,6 +54,8 @@ impl ItemKind {
+             Self::Crystal => "Cristal",
+             Self::Iron => "Minério de Ferro",
+             Self::Rune => "Runa Antiga",
++            Self::Sword => "Espada de Ferro",
++            Self::Piece(p) => p.name(),
+         }
+     }
+     pub fn heal(self) -> Option<f32> {
+@@ -57,6 +78,8 @@ pub struct Inventory {
+     pub slots: [Option<Stack>; SLOTS],
+     pub selected: Option<usize>,
+     pub dragging: Option<usize>,
++    /// Slot da hotbar em uso (0 a 5).
++    pub active: usize,
+ }
+ 
+ impl Default for Inventory {
+@@ -65,16 +88,27 @@ impl Default for Inventory {
+         for (i, kind, quantity) in [
+             (0, ItemKind::Potion, 5),
+             (1, ItemKind::GreatPotion, 2),
+-            (5, ItemKind::Crystal, 12),
+-            (6, ItemKind::Iron, 30),
++            (2, ItemKind::Sword, 1),
++            (6, ItemKind::Crystal, 12),
++            (7, ItemKind::Iron, 30),
+             (12, ItemKind::Rune, 1),
+         ] {
+             slots[i] = Some(Stack { kind, quantity });
+         }
++        // Estoque inicial de peças, fora da hotbar normal.
++        let free = [9, 10, 11, 13, 14, 15, 16, 17, 18, 20, 21];
++        let amounts = [9, 8, 16, 6, 4, 4, 9, 6, 6, 6, 4];
++        for ((i, piece), quantity) in free.into_iter().zip(PieceKind::ALL).zip(amounts) {
++            slots[i] = Some(Stack {
++                kind: ItemKind::Piece(piece),
++                quantity,
++            });
++        }
+         Self {
+             slots,
+             selected: None,
+             dragging: None,
++            active: 0,
+         }
+     }
+ }
+@@ -85,6 +119,11 @@ impl Inventory {
+         if from == to || self.slots[from].is_none() {
+             return;
+         }
++        // Peças de construção nunca entram na hotbar normal (nem por troca).
++        let piece = |i: usize| self.slots[i].is_some_and(|s| s.kind.is_piece());
++        if (to < HOTBAR && piece(from)) || (from < HOTBAR && piece(to)) {
++            return;
++        }
+         match (self.slots[from], &mut self.slots[to]) {
+             (Some(a), Some(b)) if a.kind == b.kind => {
+                 b.quantity += a.quantity;
+@@ -111,10 +150,24 @@ impl Inventory {
+         }
+     }
+ 
++    /// Leva uma peça (arrastada ou selecionada) para a hotbar de construção.
++    pub fn assign_build(&mut self, slot: usize, build: &mut BuildState) {
++        let from = self.dragging.take();
++        let from = self.selected.take().or(from);
++        if let Some(ItemKind::Piece(piece)) = from.and_then(|i| self.slots[i]).map(|s| s.kind) {
++            build.assign(slot, piece);
++        }
++    }
++
+     pub fn add(&mut self, kind: ItemKind, quantity: u32) -> bool {
+         if let Some(stack) = self.slots.iter_mut().flatten().find(|s| s.kind == kind) {
+             stack.quantity += quantity;
+-        } else if let Some(empty) = self.slots.iter_mut().find(|s| s.is_none()) {
++        } else if let Some(empty) = self
++            .slots
++            .iter_mut()
++            .skip(if kind.is_piece() { HOTBAR } else { 0 })
++            .find(|s| s.is_none())
++        {
+             *empty = Some(Stack { kind, quantity });
+         } else {
+             return false;
+@@ -122,6 +175,37 @@ impl Inventory {
+         true
+     }
+ 
++    pub fn count(&self, kind: ItemKind) -> u32 {
++        self.slots
++            .iter()
++            .flatten()
++            .filter(|s| s.kind == kind)
++            .map(|s| s.quantity)
++            .sum()
++    }
++
++    /// Gasta uma unidade; `false` se não houver.
++    pub fn consume(&mut self, kind: ItemKind) -> bool {
++        let slot = self
++            .slots
++            .iter()
++            .position(|s| s.is_some_and(|s| s.kind == kind));
++        if let Some(slot) = slot {
++            self.take_one(slot);
++        }
++        slot.is_some()
++    }
++
++    pub fn weapon(&self) -> Weapon {
++        match self.slots[self.active] {
++            Some(Stack {
++                kind: ItemKind::Sword,
++                ..
++            }) => Weapon::Sword,
++            _ => Weapon::Unarmed,
++        }
++    }
++
+     fn take_one(&mut self, slot: usize) {
+         if let Some(stack) = &mut self.slots[slot] {
+             stack.quantity -= 1;
+@@ -148,7 +232,9 @@ pub fn plugin(app: &mut App) {
+                 toggle
+                     .in_set(GameSet::Input)
+                     .run_if(resource_exists::<ButtonInput<KeyCode>>),
+-                use_item.in_set(GameSet::Act),
++                use_item
++                    .in_set(GameSet::Act)
++                    .before(crate::combat::player_attack),
+             ),
+         );
+ }
+@@ -170,8 +256,10 @@ fn toggle(
+     inventory.dragging = None;
+ }
+ 
+-fn use_item(
++/// 1 a 6 selecionam o slot; se for consumível, também é usado.
++pub fn use_item(
+     intent: Res<Intent>,
++    build: Res<BuildState>,
+     mut inventory: ResMut<Inventory>,
+     mut player: Query<&mut Health, (With<Player>, Without<Dead>)>,
+     mut sfx: MessageWriter<Sfx>,
+@@ -179,6 +267,10 @@ fn use_item(
+     let (Some(slot), Ok(mut health)) = (intent.use_slot, player.single_mut()) else {
+         return;
+     };
++    if build.active {
++        return;
++    }
++    inventory.active = slot;
+     let Some(heal) = inventory.slots[slot].and_then(|s| s.kind.heal()) else {
+         return;
+     };
+diff --git a/src/lib.rs b/src/lib.rs
+index 57c0c0e..1e92a94 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,6 +3,8 @@ pub mod abilities;
+ pub mod animation;
+ pub mod arena;
+ pub mod audio;
++pub mod building;
++pub mod building_view;
+ pub mod camera;
+ pub mod combat;
+ pub mod common;
+@@ -43,6 +45,7 @@ impl Plugin for LogicPlugin {
+                 enemy::plugin,
+                 progression::plugin,
+                 inventory::plugin,
++                building::plugin,
+             ));
+     }
+ }
+@@ -60,6 +63,7 @@ impl Plugin for PresentationPlugin {
+             effects::plugin,
+             audio::plugin,
+             ui::plugin,
++            building_view::plugin,
+         ));
+     }
+ }
+diff --git a/src/player.rs b/src/player.rs
+index 24ace6a..ba3e321 100644
+--- a/src/player.rs
++++ b/src/player.rs
+@@ -2,6 +2,7 @@ use bevy::{prelude::*, window::PrimaryWindow};
+ 
+ use crate::{
+     abilities::{Abilities, Skill},
++    building::{self, Structure},
+     combat::Combo,
+     common::*,
+     config::*,
+@@ -27,8 +28,15 @@ pub struct Intent {
+     pub aim: Option<Vec3>,
+     pub use_slot: Option<usize>,
+     pub restart: bool,
++    pub toggle_build: bool,
++    pub rotate: bool,
++    pub interact: bool,
+ }
+ 
++/// Posição do quadro anterior, para a colisão não atravessar paredes.
++#[derive(Component)]
++pub struct LastPosition(Vec3);
++
+ pub const PLAYER_START: Vec3 = Vec3::new(4.0, 0.0, 4.0);
+ 
+ /// Converte WASD (eixos da tela) para o mundo, conforme a câmera isométrica.
+@@ -84,9 +92,19 @@ fn read_controls(
+     }
+     intent.attack = mouse.just_pressed(MouseButton::Left);
+     intent.ability = [KeyCode::KeyZ, KeyCode::KeyX, KeyCode::KeyC].map(|k| keys.just_pressed(k));
+-    intent.use_slot = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3]
+-        .iter()
+-        .position(|k| keys.just_pressed(*k));
++    intent.toggle_build = keys.just_pressed(KeyCode::Digit7);
++    intent.rotate = keys.just_pressed(KeyCode::KeyR);
++    intent.interact = keys.just_pressed(KeyCode::KeyF);
++    intent.use_slot = [
++        KeyCode::Digit1,
++        KeyCode::Digit2,
++        KeyCode::Digit3,
++        KeyCode::Digit4,
++        KeyCode::Digit5,
++        KeyCode::Digit6,
++    ]
++    .iter()
++    .position(|k| keys.just_pressed(*k));
+     intent.aim = window
+         .single()
+         .ok()
+@@ -116,8 +134,11 @@ fn move_player(
+ 
+ /// Aplica empurrões, separa os corpos, respeita as paredes e gira os modelos.
+ fn settle_bodies(
++    mut commands: Commands,
+     time: Res<Time>,
+     mut bodies: Query<(&mut Transform, &Facing, &mut Reaction, Has<Dead>)>,
++    structures: Query<&Structure>,
++    mut last: Query<(Entity, Option<&mut LastPosition>), With<Reaction>>,
+ ) {
+     let dt = time.delta_secs();
+     for (mut transform, facing, mut reaction, _) in &mut bodies {
+@@ -146,6 +167,26 @@ fn settle_bodies(
+         transform.translation.x = transform.translation.x.clamp(-limit, limit);
+         transform.translation.z = transform.translation.z.clamp(-limit, limit);
+     }
++    // Paredes, pilares e portas; fundações elevam o piso.
++    let all: Vec<Structure> = structures.iter().copied().collect();
++    let rects = building::solids(&all);
++    for (entity, previous) in &mut last {
++        let Ok((mut transform, ..)) = bodies.get_mut(entity) else {
++            continue;
++        };
++        let now = transform.translation;
++        let from = previous.as_ref().map_or(now, |p| p.0);
++        let at = building::sweep(from.xz(), now.xz(), BODY_RADIUS, &rects);
++        transform.translation = Vec3::new(at.x, building::floor_height(now, &all), at.y);
++        match previous {
++            Some(mut previous) => previous.0 = transform.translation,
++            None => {
++                commands
++                    .entity(entity)
++                    .insert(LastPosition(transform.translation));
++            }
++        }
++    }
+ }
+ 
+ /// R reinicia a arena depois de morrer. Nível e itens são mantidos.
+@@ -165,13 +206,16 @@ fn restart(
+     for enemy in &enemies {
+         commands.entity(enemy).despawn();
+     }
+-    commands.entity(entity).remove::<Dead>().insert((
+-        Player::default(),
+-        Abilities::default(),
+-        Health::full(health.max),
+-        Reaction::default(),
+-        Transform::from_translation(PLAYER_START),
+-    ));
++    commands
++        .entity(entity)
++        .remove::<(Dead, LastPosition)>()
++        .insert((
++            Player::default(),
++            Abilities::default(),
++            Health::full(health.max),
++            Reaction::default(),
++            Transform::from_translation(PLAYER_START),
++        ));
+     // Cancela um reaparecimento pendente para não criar dois inimigos.
+     *spawner = Spawner::default();
+     spawn_enemy(&mut commands, 0);
+diff --git a/src/ui.rs b/src/ui.rs
+index 69283b4..a6c735e 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -9,6 +9,8 @@ use bevy::{
+ 
+ use crate::{
+     abilities::{Abilities, NAMES},
++    building::BuildState,
++    combat::Weapon,
+     common::*,
+     config::COOLDOWNS,
+     inventory::*,
+@@ -20,6 +22,9 @@ const PANEL: Color = Color::srgba(0.07, 0.06, 0.09, 0.94);
+ const SLOT: Color = Color::srgb(0.14, 0.12, 0.17);
+ const GOLD: Color = Color::srgb(0.85, 0.68, 0.3);
+ const DIM: Color = Color::srgb(0.35, 0.3, 0.35);
++/// Posições em `Icons`, depois dos itens (6 comuns + 11 peças).
++const FIST_ICON: usize = 17;
++const TABLE_ICON: usize = 21;
+ 
+ #[derive(Component, Clone, Copy, PartialEq)]
+ enum Label {
+@@ -28,6 +33,8 @@ enum Label {
+     Xp,
+     Center,
+     Info,
++    /// Nome do item em uso ou estado da construção, sobre a hotbar.
++    Hint,
+ }
+ 
+ #[derive(Component)]
+@@ -37,17 +44,40 @@ enum Bar {
+     Cooldown(usize),
+ }
+ 
+-/// Ícone e quantidade ligados a um slot do inventário.
++/// Ícone e quantidade de um slot; `true` = hotbar na tela (mostra peças no modo construtor).
+ #[derive(Component)]
+-struct ItemIcon(usize);
++struct ItemIcon(usize, bool);
+ #[derive(Component)]
+-struct ItemCount(usize);
++struct ItemCount(usize, bool);
+ #[derive(Component)]
+ struct CooldownText(usize);
+ #[derive(Component)]
+ struct InvSlot(usize);
+ #[derive(Component)]
+ struct InventoryPanel;
++/// Slots 1 a 6 da hotbar na tela.
++#[derive(Component)]
++struct HudSlot(usize);
++/// O slot 7, da mesa de construção.
++#[derive(Component)]
++struct TableSlot;
++/// Linha do inventário com a hotbar de construção.
++#[derive(Component)]
++struct BuildRow;
++#[derive(Component)]
++struct BuildSlot(usize);
++#[derive(Component)]
++struct BuildIcon(usize);
++#[derive(Component)]
++struct CombatPanel;
++#[derive(Component)]
++struct BuildHelp;
++#[derive(Component)]
++struct AttackSlot(usize);
++#[derive(Component)]
++struct AttackName(usize);
++#[derive(Component)]
++struct AttackIcon;
+ 
+ #[derive(Component)]
+ struct DamageNumber {
+@@ -108,6 +138,59 @@ const DASH: [&str; 8] = [
+ const WAVE: [&str; 8] = [
+     "...oo...", "...oo...", "...oo...", ".#.oo.#.", "#......#", "#.####.#", ".#....#.", "..####..",
+ ];
++const SWORD: [&str; 8] = [
++    "......oo", ".....ooo", "....ooo.", "#..ooo..", ".#ooo...", "..##....", ".##.#...", "##...#..",
++];
++const TABLE: [&str; 8] = [
++    "..o.....", ".ooo..o.", "########", "########", ".#.##.#.", ".#....#.", ".######.", ".#....#.",
++];
++/// Um desenho por peça, na ordem de `PieceKind::ALL`.
++const PIECES: [[&str; 8]; 11] = [
++    [
++        "........", "........", "........", "oooooooo", "########", "########", "#......#",
++        "........",
++    ],
++    [
++        "..oooo..", "...##...", "...##...", "...##...", "...##...", "...##...", "...##...",
++        "..oooo..",
++    ],
++    [
++        "oooooooo", "########", "oooooooo", "########", "oooooooo", "########", "oooooooo",
++        "########",
++    ],
++    [
++        "########", "########", "##oooo##", "##o..o##", "##o..o##", "##oooo##", "########",
++        "########",
++    ],
++    [
++        "########", "########", "##oooo##", "##o..o##", "##o..o##", "##o..o##", "##o..o##",
++        "##o..o##",
++    ],
++    [
++        ".oooooo.", ".######.", ".#oooo#.", ".######.", ".####o#.", ".######.", ".#oooo#.",
++        ".######.",
++    ],
++    [
++        "........", "........", "oooooooo", "########", "........", ".#....#.", ".#....#.",
++        "........",
++    ],
++    [
++        "......oo", ".....o##", "....o##.", "...o##..", "..o##...", ".o##....", "o##.....",
++        "##......",
++    ],
++    [
++        "........", "...oo...", "..o##o..", ".o#..#o.", "o#....#o", "#......#", "........",
++        "........",
++    ],
++    [
++        "........", "......o#", "....oo##", "..oo####", "oo######", "########", "........",
++        "........",
++    ],
++    [
++        "........", "........", "...oo...", "..o##o..", ".o####o.", "o######o", "########",
++        "........",
++    ],
++];
+ const LANCE: [&str; 8] = [
+     "......oo", ".....o#o", "....##o.", "...##...", "..##....", ".##.....", "##......", "#.......",
+ ];
+@@ -117,7 +200,14 @@ pub fn plugin(app: &mut App) {
+         .add_systems(Startup, build)
+         .add_systems(
+             Update,
+-            (update_hud, update_inventory, drag_items, damage_numbers).in_set(GameSet::Visual),
++            (
++                update_hud,
++                update_action_panels,
++                update_inventory,
++                drag_items,
++                damage_numbers,
++            )
++                .in_set(GameSet::Visual),
+         );
+ }
+ 
+@@ -175,7 +265,7 @@ fn picture(image: Handle<Image>, size: f32) -> impl Bundle {
+ fn bar(parent: &mut ChildSpawnerCommands, kind: Bar, label: Label, color: Color, height: f32) {
+     parent.spawn((
+         Node {
+-            width: px(450),
++            width: px(236),
+             height: px(height),
+             justify_content: JustifyContent::Center,
+             align_items: AlignItems::Center,
+@@ -209,18 +299,26 @@ fn build(
+     if let Err(error) = fonts.insert(AssetId::default(), Font::from_bytes(font.to_vec())) {
+         error!("fonte não carregada: {error}");
+     }
+-    // Ordem de ItemKind::ALL, seguida dos quatro golpes.
+-    let art = [
++    // Ordem de ItemKind::index, depois punho, habilidades e mesa.
++    let wood = [190, 135, 75];
++    let art: Vec<_> = [
+         (BOTTLE, [210, 45, 60]),
+         (BOTTLE, [150, 60, 220]),
+         (GEM, [60, 210, 235]),
+         (ORE, [130, 130, 145]),
+         (RUNE, [190, 140, 60]),
++        (SWORD, [150, 100, 60]),
++    ]
++    .into_iter()
++    .chain(PIECES.map(|rows| (rows, wood)))
++    .chain([
+         (FIST, [225, 165, 120]),
+         (DASH, [90, 160, 255]),
+         (WAVE, [255, 140, 40]),
+         (LANCE, [60, 220, 240]),
+-    ];
++        (TABLE, wood),
++    ])
++    .collect();
+     let icons: Vec<_> = art
+         .into_iter()
+         .map(|(rows, c)| icon(&mut images, rows, c))
+@@ -230,7 +328,7 @@ fn build(
+     commands.spawn((
+         corner(Some(10.0), Some(12.0), None, None),
+         children![text(
+-            "WASD mover | Clique: combo | Z X C habilidades\nE inventário | 1-3 usar item | R reiniciar",
++            "WASD mover | Clique: atacar | Z X C habilidades\nE inventário | 1-6 selecionar | 7 construir | F porta | R reiniciar",
+             14.0,
+             Color::srgb(0.85, 0.85, 0.9)
+         )],
+@@ -243,7 +341,44 @@ fn build(
+         },
+         children![(Label::Center, text("", 34.0, GOLD))],
+     ));
++    commands.spawn((
++        Node {
++            width: percent(100),
++            justify_content: JustifyContent::Center,
++            ..corner(None, Some(0.0), Some(86.0), None)
++        },
++        children![(Label::Hint, text("", 14.0, Color::WHITE))],
++    ));
+ 
++    // Inferior esquerdo: nível, HP e EXP.
++    commands
++        .spawn(panel(corner(None, Some(10.0), Some(10.0), None)))
++        .with_children(|p| {
++            p.spawn(Node {
++                flex_direction: FlexDirection::Column,
++                row_gap: px(5),
++                ..default()
++            })
++            .with_children(|column| {
++                column.spawn((Label::Level, text("", 16.0, GOLD)));
++                bar(
++                    column,
++                    Bar::Hp,
++                    Label::Hp,
++                    Color::srgb(0.7, 0.12, 0.15),
++                    20.0,
++                );
++                bar(
++                    column,
++                    Bar::Xp,
++                    Label::Xp,
++                    Color::srgb(0.45, 0.3, 0.8),
++                    15.0,
++                );
++            });
++        });
++
++    // Centro: hotbar de 7 slots.
+     commands
+         .spawn(Node {
+             width: percent(100),
+@@ -251,96 +386,87 @@ fn build(
+             ..corner(None, Some(0.0), Some(10.0), None)
+         })
+         .with_children(|root| {
+-            root.spawn((
+-                Node {
+-                    padding: UiRect::all(px(12)),
+-                    column_gap: px(16),
+-                    align_items: AlignItems::Center,
+-                    border: UiRect::all(px(2)),
+-                    border_radius: BorderRadius::all(px(12)),
+-                    ..default()
+-                },
+-                BackgroundColor(PANEL),
+-                BorderColor::all(GOLD),
+-            ))
+-            .with_children(|panel| {
+-                panel.spawn((
+-                    slot(76.0, GOLD),
+-                    children![(Label::Level, text("", 20.0, GOLD))],
+-                ));
+-                panel
+-                    .spawn(Node {
+-                        flex_direction: FlexDirection::Column,
+-                        row_gap: px(6),
+-                        ..default()
+-                    })
+-                    .with_children(|column| {
+-                        bar(
+-                            column,
+-                            Bar::Hp,
+-                            Label::Hp,
+-                            Color::srgb(0.7, 0.12, 0.15),
+-                            22.0,
+-                        );
+-                        bar(
+-                            column,
+-                            Bar::Xp,
+-                            Label::Xp,
+-                            Color::srgb(0.45, 0.3, 0.8),
+-                            16.0,
+-                        );
+-                        column
+-                            .spawn(Node {
+-                                column_gap: px(5),
+-                                justify_content: JustifyContent::Center,
+-                                ..default()
+-                            })
+-                            .with_children(|row| {
+-                                for (i, key) in ["LMB", "Z", "X", "C", "1", "2", "3"]
+-                                    .into_iter()
+-                                    .enumerate()
+-                                {
+-                                    row.spawn(slot(60.0, DIM)).with_children(|s| {
+-                                        if i < 4 {
+-                                            s.spawn(picture(icons[5 + i].clone(), 32.0));
+-                                        } else {
+-                                            s.spawn((
+-                                                ItemIcon(i - 4),
+-                                                picture(empty.clone(), 32.0),
+-                                            ));
+-                                            s.spawn((
+-                                                ItemCount(i - 4),
+-                                                corner(None, None, Some(0.0), Some(3.0)),
+-                                                text("", 14.0, Color::WHITE),
+-                                            ));
+-                                        }
+-                                        if (1..4).contains(&i) {
+-                                            s.spawn((
+-                                                Bar::Cooldown(i - 1),
+-                                                Node {
+-                                                    width: percent(100),
+-                                                    height: percent(0),
+-                                                    ..corner(None, Some(0.0), Some(0.0), None)
+-                                                },
+-                                                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.75)),
+-                                            ));
+-                                            s.spawn((
+-                                                CooldownText(i - 1),
+-                                                corner(None, None, Some(1.0), Some(3.0)),
+-                                                text(NAMES[i - 1], 10.0, Color::WHITE),
+-                                            ));
+-                                        }
+-                                        s.spawn((
+-                                            corner(Some(0.0), Some(3.0), None, None),
+-                                            text(key, 12.0, GOLD),
+-                                        ));
+-                                    });
+-                                }
+-                            });
++            root.spawn(panel(Node::default())).with_children(|row| {
++                for i in 0..HOTBAR {
++                    row.spawn((HudSlot(i), slot(56.0, DIM))).with_children(|s| {
++                        s.spawn((ItemIcon(i, true), picture(empty.clone(), 32.0)));
++                        s.spawn((
++                            ItemCount(i, true),
++                            corner(None, None, Some(0.0), Some(3.0)),
++                            text("", 13.0, Color::WHITE),
++                        ));
++                        s.spawn(key_label(format!("{}", i + 1)));
+                     });
++                }
++                row.spawn((TableSlot, slot(56.0, GOLD))).with_children(|s| {
++                    s.spawn(picture(icons[TABLE_ICON].clone(), 36.0));
++                    s.spawn(key_label("7".into()));
++                    s.spawn((
++                        corner(None, Some(3.0), Some(0.0), None),
++                        text("Construir", 8.0, GOLD),
++                    ));
++                });
+             });
+         });
+ 
++    // Inferior direito: golpes do equipamento e habilidades.
++    commands
++        .spawn((
++            CombatPanel,
++            panel(corner(None, None, Some(10.0), Some(10.0))),
++        ))
++        .with_children(|row| {
++            for i in 0..3 {
++                row.spawn((AttackSlot(i), slot(58.0, DIM)))
++                    .with_children(|s| {
++                        s.spawn((AttackIcon, picture(icons[FIST_ICON].clone(), 28.0)));
++                        s.spawn(key_label("LMB".into()));
++                        s.spawn((
++                            AttackName(i),
++                            corner(None, Some(2.0), Some(0.0), None),
++                            text("", 9.0, Color::WHITE),
++                        ));
++                    });
++            }
++            row.spawn(Node {
++                width: px(4),
++                ..default()
++            });
++            for (i, key) in ["Z", "X", "C"].into_iter().enumerate() {
++                row.spawn(slot(58.0, DIM)).with_children(|s| {
++                    s.spawn(picture(icons[FIST_ICON + 1 + i].clone(), 28.0));
++                    s.spawn((
++                        Bar::Cooldown(i),
++                        Node {
++                            width: percent(100),
++                            height: percent(0),
++                            ..corner(None, Some(0.0), Some(0.0), None)
++                        },
++                        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.75)),
++                    ));
++                    s.spawn((
++                        CooldownText(i),
++                        corner(None, Some(2.0), Some(0.0), None),
++                        text(NAMES[i], 9.0, Color::WHITE),
++                    ));
++                    s.spawn(key_label(key.into()));
++                });
++            }
++        });
++    commands
++        .spawn((
++            BuildHelp,
++            Visibility::Hidden,
++            panel(corner(None, None, Some(10.0), Some(10.0))),
++        ))
++        .with_children(|p| {
++            p.spawn(text(
++                "MODO CONSTRUTOR\nLMB posicionar\nR girar  F porta\n7 sair",
++                13.0,
++                GOLD,
++            ));
++        });
++
+     commands
+         .spawn((
+             InventoryPanel,
+@@ -348,7 +474,7 @@ fn build(
+             Node {
+                 width: percent(100),
+                 justify_content: JustifyContent::Center,
+-                ..corner(Some(90.0), Some(0.0), None, None)
++                ..corner(Some(50.0), Some(0.0), None, None)
+             },
+             GlobalZIndex(10),
+         ))
+@@ -357,8 +483,8 @@ fn build(
+                 Node {
+                     flex_direction: FlexDirection::Column,
+                     align_items: AlignItems::Center,
+-                    row_gap: px(10),
+-                    padding: UiRect::all(px(16)),
++                    row_gap: px(8),
++                    padding: UiRect::all(px(12)),
+                     border: UiRect::all(px(2)),
+                     border_radius: BorderRadius::all(px(12)),
+                     ..default()
+@@ -367,32 +493,49 @@ fn build(
+                 BorderColor::all(GOLD),
+             ))
+             .with_children(|panel| {
+-                panel.spawn(text("INVENTÁRIO (jogo pausado)", 20.0, GOLD));
++                panel.spawn(text("INVENTÁRIO (jogo pausado)", 18.0, GOLD));
+                 panel
+                     .spawn(Node {
+-                        width: px(COLUMNS as f32 * 70.0),
++                        width: px(COLUMNS as f32 * 64.0),
+                         flex_wrap: FlexWrap::Wrap,
+-                        column_gap: px(6),
+-                        row_gap: px(6),
++                        column_gap: px(5),
++                        row_gap: px(5),
+                         ..default()
+                     })
+                     .with_children(|grid| {
+                         for i in 0..SLOTS {
+                             grid.spawn((
+                                 InvSlot(i),
+-                                slot(64.0, if i < HOTBAR { GOLD } else { DIM }),
++                                slot(58.0, if i < HOTBAR { GOLD } else { DIM }),
+                             ))
+                             .with_children(|s| {
+-                                s.spawn((ItemIcon(i), picture(empty.clone(), 40.0)));
++                                s.spawn((ItemIcon(i, false), picture(empty.clone(), 36.0)));
+                                 s.spawn((
+-                                    ItemCount(i),
++                                    ItemCount(i, false),
+                                     corner(None, None, Some(1.0), Some(4.0)),
+-                                    text("", 15.0, Color::WHITE),
++                                    text("", 14.0, Color::WHITE),
+                                 ));
+                             });
+                         }
+                     });
+-                panel.spawn((Label::Info, text("", 14.0, Color::WHITE)));
++                panel
++                    .spawn((
++                        BuildRow,
++                        Node {
++                            column_gap: px(5),
++                            ..default()
++                        },
++                    ))
++                    .with_children(|row| {
++                        for i in 0..6 {
++                            row.spawn((BuildSlot(i), slot(52.0, GOLD)))
++                                .with_children(|s| {
++                                    s.spawn((BuildIcon(i), picture(empty.clone(), 32.0)));
++                                    s.spawn(key_label(format!("{}", i + 1)));
++                                });
++                        }
++                    });
++                panel.spawn((Label::Info, text("", 13.0, Color::WHITE)));
+                 panel.spawn(text(
+                     "Arraste, ou clique na origem e no destino. E / Esc fecha.",
+                     12.0,
+@@ -403,11 +546,34 @@ fn build(
+     commands.insert_resource(Icons(icons));
+ }
+ 
++fn panel(node: Node) -> impl Bundle {
++    (
++        Node {
++            padding: UiRect::all(px(6)),
++            column_gap: px(4),
++            align_items: AlignItems::Center,
++            border: UiRect::all(px(2)),
++            border_radius: BorderRadius::all(px(10)),
++            ..node
++        },
++        BackgroundColor(PANEL),
++        BorderColor::all(GOLD),
++    )
++}
++
++fn key_label(key: String) -> impl Bundle {
++    (
++        corner(Some(0.0), Some(3.0), None, None),
++        text(key, 11.0, GOLD),
++    )
++}
++
+ #[allow(clippy::too_many_arguments)]
+ fn update_hud(
+     time: Res<Time>,
+     progression: Res<Progression>,
+     inventory: Res<Inventory>,
++    build: Res<BuildState>,
+     icons: Res<Icons>,
+     mut banner: ResMut<Banner>,
+     player: Query<(&Health, &Abilities, Has<Dead>), With<Player>>,
+@@ -439,11 +605,24 @@ fn update_hud(
+             Bar::Cooldown(i) => node.height = percent(abilities.cooldown[i] / COOLDOWNS[i] * 100.0),
+         }
+     }
++    let hint = if build.active {
++        match (build.piece(), build.preview) {
++            (Some(piece), preview) => {
++                let left = inventory.count(ItemKind::Piece(piece));
++                let status = preview.and_then(|p| p.check.err()).unwrap_or("");
++                format!("{} x{left}  {status}", piece.name())
++            }
++            (None, _) => "Slot vazio: abra o inventário (E)".into(),
++        }
++    } else {
++        inventory.slots[inventory.active].map_or("Desarmado".into(), |s| s.kind.name().to_string())
++    };
+     for (label, mut text) in &mut labels {
+         let value = match label {
+-            Label::Level => format!("NV {}", progression.level),
++            Label::Level => format!("NÍVEL {}", progression.level),
+             Label::Hp => format!("HP {:.0} / {:.0}", health.current.ceil(), health.max),
+             Label::Xp => format!("EXP {} / {}", progression.xp, progression.xp_to_next()),
++            Label::Hint => hint.clone(),
+             Label::Center if dead => "VOCÊ CAIU - pressione R".into(),
+             Label::Center if banner.time > 0.0 => format!("NÍVEL {}!", banner.level),
+             Label::Center => String::new(),
+@@ -461,28 +640,114 @@ fn update_hud(
+             NAMES[*i].into()
+         };
+     }
+-    for (ItemIcon(i), mut image) in &mut item_icons {
+-        match inventory.slots[*i] {
+-            Some(stack) => {
+-                let index = ItemKind::ALL
+-                    .iter()
+-                    .position(|k| *k == stack.kind)
+-                    .unwrap_or(0);
+-                image.image = icons.0[index].clone();
+-                image.color = Color::WHITE;
++    // Na tela, os slots 1 a 6 mostram peças no modo construtor.
++    let shown = |i: usize| -> Option<(ItemKind, u32)> {
++        let kind = ItemKind::Piece(build.bar[i]?);
++        Some((kind, inventory.count(kind)))
++    };
++    let content = |i: usize, hud: bool| -> Option<(ItemKind, u32)> {
++        if hud && build.active {
++            shown(i)
++        } else {
++            inventory.slots[i].map(|s| (s.kind, s.quantity))
++        }
++    };
++    for (ItemIcon(i, hud), mut image) in &mut item_icons {
++        match content(*i, *hud) {
++            Some((kind, quantity)) => {
++                image.image = icons.0[kind.index()].clone();
++                image.color = if quantity == 0 {
++                    Color::srgba(1.0, 1.0, 1.0, 0.25)
++                } else {
++                    Color::WHITE
++                };
+             }
+             None => image.color = Color::NONE,
+         }
+     }
+-    for (ItemCount(i), mut text) in &mut counts {
+-        text.0 = inventory.slots[*i].map_or(String::new(), |s| s.quantity.to_string());
++    for (ItemCount(i, hud), mut text) in &mut counts {
++        text.0 = content(*i, *hud).map_or(String::new(), |(_, q)| q.to_string());
++    }
++}
++
++/// Destaques da hotbar, golpes do equipamento e troca de painel no modo construtor.
++#[allow(clippy::type_complexity)]
++fn update_action_panels(
++    inventory: Res<Inventory>,
++    build: Res<BuildState>,
++    icons: Res<Icons>,
++    player: Query<&Player>,
++    mut borders: Query<
++        (
++            &mut BorderColor,
++            Option<&HudSlot>,
++            Option<&TableSlot>,
++            Option<&AttackSlot>,
++        ),
++        Or<(With<HudSlot>, With<TableSlot>, With<AttackSlot>)>,
++    >,
++    mut names: Query<(&AttackName, &mut Text)>,
++    mut attack_icons: Query<&mut ImageNode, With<AttackIcon>>,
++    mut combat: Query<&mut Visibility, (With<CombatPanel>, Without<BuildHelp>)>,
++    mut help: Query<&mut Visibility, With<BuildHelp>>,
++) {
++    let Ok(player) = player.single() else {
++        return;
++    };
++    let weapon = inventory.weapon();
++    let step = player.combo.current.as_ref().map(|s| s.step);
++    for (mut border, hud, table, attack) in &mut borders {
++        let selected = if build.active {
++            build.selected
++        } else {
++            inventory.active
++        };
++        let color = match (hud, table, attack) {
++            (Some(HudSlot(i)), ..) if *i == selected => Color::WHITE,
++            (_, Some(_), _) if build.active => Color::WHITE,
++            (_, Some(_), _) => GOLD,
++            (.., Some(AttackSlot(i))) if step == Some(*i) => Color::WHITE,
++            _ => DIM,
++        };
++        *border = BorderColor::all(color);
++    }
++    for (AttackName(i), mut text) in &mut names {
++        let name = weapon.attack_names()[*i];
++        if text.0 != name {
++            text.0 = name.into();
++        }
++    }
++    let index = match weapon {
++        Weapon::Sword => ItemKind::Sword.index(),
++        Weapon::Unarmed => FIST_ICON,
++    };
++    for mut image in &mut attack_icons {
++        image.image = icons.0[index].clone();
++    }
++    let visible = |yes: bool| {
++        if yes {
++            Visibility::Inherited
++        } else {
++            Visibility::Hidden
++        }
++    };
++    for mut v in &mut combat {
++        *v = visible(!build.active);
++    }
++    for mut v in &mut help {
++        *v = visible(build.active);
+     }
+ }
+ 
++#[allow(clippy::type_complexity)]
+ fn update_inventory(
+     open: Res<InventoryOpen>,
+     inventory: Res<Inventory>,
++    build: Res<BuildState>,
++    icons: Res<Icons>,
+     mut panel: Query<&mut Visibility, With<InventoryPanel>>,
++    mut row: Query<&mut Node, With<BuildRow>>,
++    mut build_icons: Query<(&BuildIcon, &mut ImageNode)>,
+     mut slots: Query<(&InvSlot, &mut BorderColor)>,
+     mut labels: Query<(&Label, &mut Text)>,
+ ) {
+@@ -493,6 +758,22 @@ fn update_inventory(
+             Visibility::Hidden
+         };
+     }
++    for mut node in &mut row {
++        node.display = if build.active {
++            Display::Flex
++        } else {
++            Display::None
++        };
++    }
++    for (BuildIcon(i), mut image) in &mut build_icons {
++        match build.bar[*i] {
++            Some(piece) => {
++                image.image = icons.0[ItemKind::Piece(piece).index()].clone();
++                image.color = Color::WHITE;
++            }
++            None => image.color = Color::NONE,
++        }
++    }
+     for (InvSlot(i), mut border) in &mut slots {
+         let color = if inventory.selected == Some(*i) {
+             Color::WHITE
+@@ -503,13 +784,18 @@ fn update_inventory(
+         };
+         *border = BorderColor::all(color);
+     }
+-    let info = inventory.selected.and_then(|i| inventory.slots[i]).map_or(
+-        "Slots dourados = atalhos 1, 2 e 3".into(),
+-        |s| match s.kind.heal() {
++    let default = if build.active {
++        "Leve uma peça até a fileira de construção"
++    } else {
++        "Slots dourados = atalhos 1 a 6"
++    };
++    let info = inventory
++        .selected
++        .and_then(|i| inventory.slots[i])
++        .map_or(default.into(), |s| match s.kind.heal() {
+             Some(heal) => format!("{} x{} (cura {heal:.0})", s.kind.name(), s.quantity),
+             None => format!("{} x{}", s.kind.name(), s.quantity),
+-        },
+-    );
++        });
+     for (label, mut text) in &mut labels {
+         if *label == Label::Info && text.0 != info {
+             text.0.clone_from(&info);
+@@ -522,6 +808,8 @@ fn drag_items(
+     open: Res<InventoryOpen>,
+     window: Query<&Window, With<PrimaryWindow>>,
+     slots: Query<(&InvSlot, &ComputedNode, &UiGlobalTransform)>,
++    build_slots: Query<(&BuildSlot, &ComputedNode, &UiGlobalTransform)>,
++    mut build: ResMut<BuildState>,
+     mut inventory: ResMut<Inventory>,
+ ) {
+     let cursor = window
+@@ -539,7 +827,14 @@ fn drag_items(
+         inventory.dragging = hovered;
+     }
+     if mouse.just_released(MouseButton::Left) {
+-        inventory.release(hovered);
++        let over_build = build_slots
++            .iter()
++            .find(|(_, node, transform)| node.contains_point(**transform, cursor))
++            .map(|(slot, ..)| slot.0);
++        match over_build {
++            Some(slot) if build.active => inventory.assign_build(slot, &mut build),
++            _ => inventory.release(hovered),
++        }
+     }
+ }
+ 
+diff --git a/src/voxel_models.rs b/src/voxel_models.rs
+index 3bc08f5..68ebd54 100644
+--- a/src/voxel_models.rs
++++ b/src/voxel_models.rs
+@@ -7,7 +7,7 @@ use bevy::{
+     prelude::*,
+ };
+ 
+-use crate::{common::*, enemy::Enemy, player::Player};
++use crate::{combat::Weapon, common::*, enemy::Enemy, inventory::Inventory, player::Player};
+ 
+ #[derive(Default)]
+ pub struct VoxelGrid(HashMap<IVec3, Color>);
+@@ -25,6 +25,16 @@ impl VoxelGrid {
+         self
+     }
+ 
++    /// Abre um vão (janela, porta).
++    pub fn clear(mut self, min: [i32; 3], max: [i32; 3]) -> Self {
++        self.0.retain(|c, _| {
++            !(min[0]..max[0]).contains(&c.x)
++                || !(min[1]..max[1]).contains(&c.y)
++                || !(min[2]..max[2]).contains(&c.z)
++        });
++        self
++    }
++
+     /// `pivot` é dado em voxels e vira a origem da malha.
+     pub fn mesh(&self, size: f32, pivot: Vec3) -> Mesh {
+         let (mut positions, mut normals, mut colors, mut indices) =
+@@ -96,6 +106,9 @@ struct HealthBar(Entity);
+ #[derive(Component)]
+ struct HealthFill;
+ 
++#[derive(Component)]
++struct HeldSword;
++
+ #[derive(Resource)]
+ struct SkinMaterials {
+     normal: Handle<StandardMaterial>,
+@@ -201,7 +214,7 @@ fn joint_base(part: Part) -> Vec3 {
+ pub fn plugin(app: &mut App) {
+     app.add_systems(Startup, setup_materials).add_systems(
+         Update,
+-        (attach_models, tint, health_bars).in_set(GameSet::Visual),
++        (attach_models, tint, health_bars, held_weapon).in_set(GameSet::Visual),
+     );
+ }
+ 
+@@ -240,6 +253,8 @@ fn attach_models(
+                 Visibility::default(),
+             )
+         };
++        // O dono precisa de `Visibility` para as partes herdarem (aviso B0004).
++        commands.entity(owner).insert(Visibility::default());
+         let body = commands.spawn((joint(Part::Body), ChildOf(owner))).id();
+         let mut torso = body;
+         for (part, grid, pivot) in character(is_enemy) {
+@@ -259,6 +274,23 @@ fn attach_models(
+             if part == Part::Torso {
+                 torso = entity;
+             }
++            if part == Part::ArmR && !is_enemy {
++                let blade = rgb(200, 208, 220);
++                let sword = VoxelGrid::default()
++                    .fill([0, 0, -2], [1, 1, 2], rgb(100, 65, 35))
++                    .fill([-2, 0, 2], [3, 1, 3], rgb(235, 190, 60))
++                    .fill([0, 0, 3], [1, 2, 11], blade)
++                    .fill([0, 0, 11], [1, 1, 12], blade);
++                commands.spawn((
++                    HeldSword,
++                    Mesh3d(meshes.add(sword.mesh(VOXEL, Vec3::new(0.5, 0.5, 0.0)))),
++                    MeshMaterial3d(skins.normal.clone()),
++                    // Na mão, na ponta do braço.
++                    Transform::from_translation(Vec3::new(0.0, -6.0, 1.5) * VOXEL),
++                    Visibility::Hidden,
++                    ChildOf(entity),
++                ));
++            }
+         }
+         // Sombra falsa: bem mais barata que sombras reais numa GPU integrada.
+         let mut flat = |color: Color| {
+@@ -341,3 +373,13 @@ fn health_bars(
+         }
+     }
+ }
++
++fn held_weapon(inventory: Res<Inventory>, mut swords: Query<&mut Visibility, With<HeldSword>>) {
++    for mut visibility in &mut swords {
++        *visibility = if inventory.weapon() == Weapon::Sword {
++            Visibility::Inherited
++        } else {
++            Visibility::Hidden
++        };
++    }
++}
+diff --git a/tests/building.rs b/tests/building.rs
+new file mode 100644
+index 0000000..2057aa1
+--- /dev/null
++++ b/tests/building.rs
+@@ -0,0 +1,376 @@
++//! Fluxo de hotbar, combate e construção, sem janela.
++use std::time::Duration;
++
++use bevy::{prelude::*, time::TimeUpdateStrategy};
++use mythforge_frontier::{
++    LogicPlugin,
++    abilities::Abilities,
++    building::*,
++    common::*,
++    config::*,
++    enemy::Enemy,
++    inventory::*,
++    player::{Intent, Player},
++};
++
++fn game() -> App {
++    let mut app = App::new();
++    app.add_plugins((MinimalPlugins, LogicPlugin))
++        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
++            20,
++        )));
++    app.update();
++    app.update();
++    app
++}
++
++fn run(app: &mut App, seconds: f32) {
++    for _ in 0..(seconds / 0.02).ceil() as u32 {
++        app.update();
++    }
++}
++
++fn press(app: &mut App, set: impl FnOnce(&mut Intent)) {
++    set(&mut app.world_mut().resource_mut::<Intent>());
++    app.update();
++}
++
++fn player(app: &mut App) -> Entity {
++    app.world_mut()
++        .query_filtered::<Entity, With<Player>>()
++        .single(app.world())
++        .unwrap()
++}
++
++fn enemy(app: &mut App) -> Entity {
++    app.world_mut()
++        .query_filtered::<Entity, With<Enemy>>()
++        .single(app.world())
++        .unwrap()
++}
++
++fn set_pos(app: &mut App, e: Entity, x: f32, z: f32) {
++    // Teleporte: sem a posição anterior, a colisão não "varre" o caminho.
++    app.world_mut()
++        .entity_mut(e)
++        .remove::<mythforge_frontier::player::LastPosition>()
++        .get_mut::<Transform>()
++        .unwrap()
++        .translation = Vec3::new(x, 0.0, z);
++}
++
++fn pos(app: &App, e: Entity) -> Vec3 {
++    app.world().get::<Transform>(e).unwrap().translation
++}
++
++fn structures(app: &mut App) -> Vec<Structure> {
++    app.world_mut()
++        .query::<&Structure>()
++        .iter(app.world())
++        .copied()
++        .collect()
++}
++
++fn count(app: &App, kind: PieceKind) -> u32 {
++    app.world()
++        .resource::<Inventory>()
++        .count(ItemKind::Piece(kind))
++}
++
++fn build(app: &App) -> &BuildState {
++    app.world().resource::<BuildState>()
++}
++
++/// Aponta o cursor para (x, z) no plano da peça e devolve a validação da prévia.
++fn aim(app: &mut App, kind: PieceKind, x: f32, z: f32, click: bool) -> Result<(), &'static str> {
++    app.world_mut().resource_mut::<BuildState>().assign(0, kind);
++    let h = if kind.is_upper() { UPPER } else { FLOOR };
++    press(app, |i| {
++        i.use_slot = Some(0);
++        i.aim = Some(Vec3::new(x - h, 0.0, z - h));
++    });
++    let check = build(app).preview.expect("sem prévia").check;
++    if click {
++        press(app, |i| {
++            i.attack = true;
++            i.aim = Some(Vec3::new(x - h, 0.0, z - h));
++        });
++    }
++    check
++}
++
++fn place(app: &mut App, kind: PieceKind, x: f32, z: f32) {
++    let before = count(app, kind);
++    assert_eq!(aim(app, kind, x, z, true), Ok(()), "{kind:?} em ({x}, {z})");
++    app.update();
++    assert_eq!(count(app, kind), before - 1, "consumo de {kind:?}");
++}
++
++fn builder() -> App {
++    let mut app = game();
++    press(&mut app, |i| i.toggle_build = true);
++    assert!(build(&app).active);
++    app
++}
++
++#[test]
++fn key_seven_toggles_and_inventory_stays_intact() {
++    let mut app = game();
++    press(&mut app, |i| i.use_slot = Some(2));
++    let before = app.world().resource::<Inventory>().slots;
++    press(&mut app, |i| i.toggle_build = true);
++    assert!(build(&app).active);
++    press(&mut app, |i| i.use_slot = Some(1));
++    assert_eq!(build(&app).selected, 1);
++    assert_eq!(build(&app).piece(), Some(PieceKind::Wall));
++    press(&mut app, |i| i.toggle_build = true);
++    assert!(!build(&app).active && build(&app).preview.is_none());
++    let inventory = app.world().resource::<Inventory>();
++    assert_eq!(inventory.active, 2, "slot anterior restaurado");
++    assert_eq!(inventory.slots, before);
++}
++
++#[test]
++fn pieces_never_enter_the_normal_hotbar() {
++    let mut inventory = Inventory::default();
++    let before = inventory.slots;
++    inventory.move_item(9, 3); // peça para slot vazio
++    inventory.move_item(9, 0); // troca com poção
++    inventory.move_item(0, 9); // troca no sentido inverso
++    assert_eq!(inventory.slots, before);
++    inventory.slots[9] = None;
++    assert!(inventory.add(ItemKind::Piece(PieceKind::Foundation), 1));
++    assert!(
++        inventory.slots[..HOTBAR]
++            .iter()
++            .flatten()
++            .all(|s| !s.kind.is_piece())
++    );
++}
++
++#[test]
++fn dragging_a_piece_fills_the_build_hotbar() {
++    let mut inventory = Inventory::default();
++    let mut state = BuildState::default();
++    let slot = inventory
++        .slots
++        .iter()
++        .position(|s| s.is_some_and(|s| s.kind == ItemKind::Piece(PieceKind::Slope)))
++        .unwrap();
++    inventory.dragging = Some(slot);
++    inventory.assign_build(1, &mut state);
++    assert_eq!(state.bar[1], Some(PieceKind::Slope));
++}
++
++#[test]
++fn sword_and_fists_use_their_own_attacks() {
++    for (slot, expected) in [(2, SWORD_COMBO[0].damage), (3, COMBO[0].damage)] {
++        let mut app = game();
++        let (p, e) = (player(&mut app), enemy(&mut app));
++        let at = pos(&app, p);
++        set_pos(&mut app, e, at.x - 1.3, at.z);
++        app.world_mut().get_mut::<Enemy>(e).unwrap().cooldown = 100.0;
++        press(&mut app, |i| i.use_slot = Some(slot));
++        press(&mut app, |i| i.attack = true);
++        run(&mut app, 0.6);
++        assert_eq!(
++            ENEMY_HP - app.world().get::<Health>(e).unwrap().current,
++            expected
++        );
++    }
++}
++
++#[test]
++fn builder_mode_blocks_attacks_and_abilities() {
++    let mut app = builder();
++    let (p, e) = (player(&mut app), enemy(&mut app));
++    let at = pos(&app, p);
++    set_pos(&mut app, e, at.x - 1.3, at.z);
++    app.world_mut().get_mut::<Enemy>(e).unwrap().cooldown = 100.0;
++    press(&mut app, |i| {
++        i.attack = true;
++        i.ability = [true; 3];
++    });
++    run(&mut app, 1.0);
++    assert_eq!(app.world().get::<Health>(e).unwrap().current, ENEMY_HP);
++    assert_eq!(app.world().get::<Abilities>(p).unwrap().cooldown, [0.0; 3]);
++    assert!(
++        app.world()
++            .get::<Player>(p)
++            .unwrap()
++            .combo
++            .current
++            .is_none()
++    );
++}
++
++#[test]
++fn placement_rules() {
++    let mut app = builder();
++    use PieceKind::*;
++    assert_eq!(
++        aim(&mut app, Wall, 1.5, 0.05, false),
++        Err("Precisa de uma fundação")
++    );
++    assert_eq!(
++        aim(&mut app, Door, 1.5, 0.05, false),
++        Err("Precisa de um batente")
++    );
++    assert_eq!(
++        aim(&mut app, Ceiling, 1.5, 1.5, false),
++        Err("Sem sustentação")
++    );
++    assert_eq!(
++        aim(&mut app, Foundation, 4.5, 4.5, false),
++        Err("Há alguém no caminho")
++    );
++    assert_eq!(
++        aim(&mut app, Foundation, -10.5, -10.5, false),
++        Err("Longe demais")
++    );
++    assert_eq!(
++        aim(&mut app, Foundation, 13.0, 4.0, false),
++        Err("Fora da arena")
++    );
++    place(&mut app, Foundation, 1.5, 1.5);
++    assert_eq!(
++        aim(&mut app, Foundation, 1.5, 1.5, true),
++        Err("Espaço ocupado")
++    );
++    assert_eq!(structures(&mut app).len(), 1);
++    assert_eq!(count(&app, Foundation), 8);
++}
++
++#[test]
++fn no_stock_no_building() {
++    let mut app = builder();
++    {
++        let mut inventory = app.world_mut().resource_mut::<Inventory>();
++        while inventory.consume(ItemKind::Piece(PieceKind::Foundation)) {}
++    }
++    assert_eq!(
++        aim(&mut app, PieceKind::Foundation, 1.5, 1.5, true),
++        Err("Sem peças no inventário")
++    );
++    app.update();
++    assert!(structures(&mut app).is_empty());
++}
++
++#[test]
++fn rotation_changes_the_piece() {
++    let mut app = builder();
++    press(&mut app, |i| i.rotate = true);
++    assert_eq!(build(&app).rot, 1);
++    place(&mut app, PieceKind::Foundation, 1.5, 1.5);
++    let piece = structures(&mut app)[0];
++    assert_eq!(piece.rot, 1);
++    assert!(piece.yaw() != 0.0);
++}
++
++#[test]
++fn full_house_door_and_collision() {
++    use PieceKind::*;
++    let mut app = builder();
++    place(&mut app, Foundation, 1.5, 1.5);
++    place(&mut app, Wall, 1.5, 0.05);
++    place(&mut app, WindowWall, 0.05, 1.5);
++    place(&mut app, Wall, 2.95, 1.5);
++    place(&mut app, Doorway, 1.5, 2.95);
++    place(&mut app, Door, 1.5, 2.95);
++    place(&mut app, Pillar, 0.0, 0.0);
++    place(&mut app, Ceiling, 1.5, 1.5);
++    press(&mut app, |i| i.toggle_build = true);
++
++    let p = player(&mut app);
++    let e = enemy(&mut app);
++    set_pos(&mut app, e, -10.0, 10.0);
++    set_pos(&mut app, p, 1.5, 4.5);
++    app.update();
++    // Movimento (1, 1) na tela é -Z no mundo: em direção à porta.
++    let walk = |app: &mut App| {
++        for _ in 0..60 {
++            press(app, |i| i.movement = Vec2::ONE);
++        }
++    };
++    walk(&mut app);
++    assert!(
++        pos(&app, p).z > 3.6,
++        "porta fechada deixou passar: {}",
++        pos(&app, p)
++    );
++    press(&mut app, |i| i.interact = true);
++    assert!(
++        structures(&mut app)
++            .iter()
++            .any(|s| s.kind == Door && s.open)
++    );
++    walk(&mut app);
++    let inside = pos(&app, p);
++    assert!(inside.z < 2.0, "não entrou: {inside}");
++    assert!(inside.z > 0.6, "atravessou a parede do fundo: {inside}");
++    assert_eq!(inside.y, FLOOR, "não subiu na fundação");
++}
++
++#[test]
++fn walls_stop_dash_and_enemy_hits() {
++    let mut app = builder();
++    place(&mut app, PieceKind::Foundation, 1.5, 1.5);
++    place(&mut app, PieceKind::Wall, 1.5, 2.95);
++    press(&mut app, |i| i.toggle_build = true);
++    let (p, e) = (player(&mut app), enemy(&mut app));
++    set_pos(&mut app, p, 1.5, 3.8);
++    set_pos(&mut app, e, 1.5, 2.2);
++    app.update();
++    run(&mut app, 3.0);
++    assert_eq!(app.world().get::<Health>(p).unwrap().current, PLAYER_HP);
++    press(&mut app, |i| {
++        i.ability[0] = true;
++        i.aim = Some(Vec3::new(1.5, 0.0, -5.0));
++    });
++    run(&mut app, 0.5);
++    assert!(
++        pos(&app, p).z > 3.6,
++        "investida atravessou: {}",
++        pos(&app, p)
++    );
++}
++
++#[test]
++fn roofs_and_gables() {
++    use PieceKind::*;
++    let mut app = builder();
++    place(&mut app, Foundation, 1.5, 1.5);
++    place(&mut app, Foundation, 4.5, -1.5);
++    place(&mut app, Foundation, 1.5, -1.5);
++    place(&mut app, Wall, 0.05, 1.5);
++    place(&mut app, Wall, 0.05, -1.5);
++    place(&mut app, Wall, 2.95, -1.5);
++    place(&mut app, Slope, 1.5, 1.5);
++    // Ponta sul do primeiro módulo "/".
++    place(&mut app, Gable, 1.5, 2.95);
++    assert!(
++        !structures(&mut app)
++            .iter()
++            .any(|s| s.kind == Gable && s.small)
++    );
++    place(&mut app, DoubleSlope, 1.5, -1.5);
++    // Ponta do teto /\ (aresta norte da célula): triângulo pequeno.
++    place(&mut app, Gable, 1.5, -2.95);
++    assert!(
++        structures(&mut app)
++            .iter()
++            .any(|s| s.kind == Gable && s.small)
++    );
++    // Dois módulos lado a lado na aresta sul.
++    place(&mut app, Slope, 4.5, -1.5);
++    place(&mut app, DoubleGable, 3.3, 0.05);
++    assert!(
++        structures(&mut app)
++            .iter()
++            .any(|s| s.anchor == Anchor::Span(IVec2::ZERO, mythforge_frontier::building::Axis::X))
++    );
++    assert_eq!(
++        aim(&mut app, Gable, 4.5, 0.05, false),
++        Err("Espaço ocupado")
++    );
++}
+-- 
+2.43.0
+

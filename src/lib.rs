@@ -3,6 +3,8 @@ pub mod abilities;
 pub mod animation;
 pub mod arena;
 pub mod audio;
+pub mod building;
+pub mod building_view;
 pub mod camera;
 pub mod combat;
 pub mod common;
@@ -43,6 +45,7 @@ impl Plugin for LogicPlugin {
                 enemy::plugin,
                 progression::plugin,
                 inventory::plugin,
+                building::plugin,
             ));
     }
 }
@@ -60,6 +63,7 @@ impl Plugin for PresentationPlugin {
             effects::plugin,
             audio::plugin,
             ui::plugin,
+            building_view::plugin,
         ));
     }
 }

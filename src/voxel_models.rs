@@ -7,7 +7,7 @@ use bevy::{
     prelude::*,
 };
 
-use crate::{common::*, enemy::Enemy, player::Player};
+use crate::{combat::Weapon, common::*, enemy::Enemy, inventory::Inventory, player::Player};
 
 #[derive(Default)]
 pub struct VoxelGrid(HashMap<IVec3, Color>);
@@ -22,6 +22,16 @@ impl VoxelGrid {
                 }
             }
         }
+        self
+    }
+
+    /// Abre um vão (janela, porta).
+    pub fn clear(mut self, min: [i32; 3], max: [i32; 3]) -> Self {
+        self.0.retain(|c, _| {
+            !(min[0]..max[0]).contains(&c.x)
+                || !(min[1]..max[1]).contains(&c.y)
+                || !(min[2]..max[2]).contains(&c.z)
+        });
         self
     }
 
@@ -95,6 +105,9 @@ struct HealthBar(Entity);
 
 #[derive(Component)]
 struct HealthFill;
+
+#[derive(Component)]
+struct HeldSword;
 
 #[derive(Resource)]
 struct SkinMaterials {
@@ -201,7 +214,7 @@ fn joint_base(part: Part) -> Vec3 {
 pub fn plugin(app: &mut App) {
     app.add_systems(Startup, setup_materials).add_systems(
         Update,
-        (attach_models, tint, health_bars).in_set(GameSet::Visual),
+        (attach_models, tint, health_bars, held_weapon).in_set(GameSet::Visual),
     );
 }
 
@@ -240,6 +253,8 @@ fn attach_models(
                 Visibility::default(),
             )
         };
+        // O dono precisa de `Visibility` para as partes herdarem (aviso B0004).
+        commands.entity(owner).insert(Visibility::default());
         let body = commands.spawn((joint(Part::Body), ChildOf(owner))).id();
         let mut torso = body;
         for (part, grid, pivot) in character(is_enemy) {
@@ -258,6 +273,23 @@ fn attach_models(
                 .id();
             if part == Part::Torso {
                 torso = entity;
+            }
+            if part == Part::ArmR && !is_enemy {
+                let blade = rgb(200, 208, 220);
+                let sword = VoxelGrid::default()
+                    .fill([0, 0, -2], [1, 1, 2], rgb(100, 65, 35))
+                    .fill([-2, 0, 2], [3, 1, 3], rgb(235, 190, 60))
+                    .fill([0, 0, 3], [1, 2, 11], blade)
+                    .fill([0, 0, 11], [1, 1, 12], blade);
+                commands.spawn((
+                    HeldSword,
+                    Mesh3d(meshes.add(sword.mesh(VOXEL, Vec3::new(0.5, 0.5, 0.0)))),
+                    MeshMaterial3d(skins.normal.clone()),
+                    // Na mão, na ponta do braço.
+                    Transform::from_translation(Vec3::new(0.0, -6.0, 1.5) * VOXEL),
+                    Visibility::Hidden,
+                    ChildOf(entity),
+                ));
             }
         }
         // Sombra falsa: bem mais barata que sombras reais numa GPU integrada.
@@ -339,5 +371,15 @@ fn health_bars(
             fill.scale.x = health.ratio().max(0.001);
             fill.translation.x = -0.72 * (1.0 - health.ratio());
         }
+    }
+}
+
+fn held_weapon(inventory: Res<Inventory>, mut swords: Query<&mut Visibility, With<HeldSword>>) {
+    for mut visibility in &mut swords {
+        *visibility = if inventory.weapon() == Weapon::Sword {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
     }
 }

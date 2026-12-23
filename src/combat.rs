@@ -2,12 +2,37 @@
 use bevy::prelude::*;
 
 use crate::{
+    building::{self, BuildState, Structure},
     common::*,
     config::*,
     enemy::Enemy,
+    inventory::Inventory,
     player::{Intent, Player},
     progression::Progression,
 };
+
+/// O que está na mão decide o conjunto de golpes.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Weapon {
+    #[default]
+    Unarmed,
+    Sword,
+}
+
+impl Weapon {
+    pub fn attacks(self) -> &'static [AttackDef; 3] {
+        match self {
+            Self::Unarmed => &COMBO,
+            Self::Sword => &SWORD_COMBO,
+        }
+    }
+    pub fn attack_names(self) -> [&'static str; 3] {
+        match self {
+            Self::Unarmed => ["Soco", "Cruzado", "Chute"],
+            Self::Sword => ["Corte", "Revés", "Estocada"],
+        }
+    }
+}
 
 pub struct Swing {
     pub step: usize,
@@ -23,6 +48,7 @@ pub struct Combo {
     next: usize,
     window: f32,
     queued: usize,
+    pub weapon: Weapon,
 }
 
 impl Combo {
@@ -54,7 +80,7 @@ impl Combo {
         };
         swing.time += dt;
         let step = swing.step;
-        if swing.time < COMBO[step].duration {
+        if swing.time < self.weapon.attacks()[step].duration {
             return false;
         }
         self.current = None;
@@ -73,7 +99,18 @@ impl Combo {
     }
 
     pub fn cancel(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            weapon: self.weapon,
+            ..Self::default()
+        };
+    }
+
+    /// Trocar de arma interrompe o combo.
+    pub fn equip(&mut self, weapon: Weapon) {
+        if self.weapon != weapon {
+            self.cancel();
+            self.weapon = weapon;
+        }
     }
 }
 
@@ -112,7 +149,10 @@ pub fn plugin(app: &mut App) {
 }
 
 #[allow(clippy::type_complexity)]
-fn player_attack(
+pub fn player_attack(
+    build: Res<BuildState>,
+    inventory: Res<Inventory>,
+    structures: Query<&Structure>,
     time: Res<Time>,
     intent: Res<Intent>,
     progression: Res<Progression>,
@@ -126,7 +166,8 @@ fn player_attack(
         return;
     };
     let pos = transform.translation;
-    if player.skill.is_some() {
+    player.combo.equip(inventory.weapon());
+    if build.active || player.skill.is_some() {
         return;
     }
     let mut started = player.combo.tick(time.delta_secs());
@@ -142,10 +183,12 @@ fn player_attack(
         );
         sfx.write(Sfx::Swing);
     }
+    let weapon = player.combo.weapon;
     let Some(swing) = &mut player.combo.current else {
         return;
     };
-    let def = COMBO[swing.step];
+    let def = weapon.attacks()[swing.step];
+    let walls = building::solids(&structures);
     // Testa a sobreposição do quadro inteiro para não pular a janela em FPS baixo.
     let previous = swing.time - time.delta_secs();
     if swing.time < def.active.0 || previous > def.active.1 {
@@ -162,6 +205,7 @@ fn player_attack(
     for (enemy, target) in &enemies {
         if !swing.hits.contains(&enemy)
             && flat_distance(center, target.translation) <= def.radius + BODY_RADIUS
+            && !building::blocked(pos, target.translation, &walls)
         {
             swing.hits.push(enemy);
             hits.write(Hit {

@@ -9,6 +9,8 @@ use bevy::{
 
 use crate::{
     abilities::{Abilities, NAMES},
+    building::BuildState,
+    combat::Weapon,
     common::*,
     config::COOLDOWNS,
     inventory::*,
@@ -20,6 +22,9 @@ const PANEL: Color = Color::srgba(0.07, 0.06, 0.09, 0.94);
 const SLOT: Color = Color::srgb(0.14, 0.12, 0.17);
 const GOLD: Color = Color::srgb(0.85, 0.68, 0.3);
 const DIM: Color = Color::srgb(0.35, 0.3, 0.35);
+/// Posições em `Icons`, depois dos itens (6 comuns + 11 peças).
+const FIST_ICON: usize = 17;
+const TABLE_ICON: usize = 21;
 
 #[derive(Component, Clone, Copy, PartialEq)]
 enum Label {
@@ -28,6 +33,8 @@ enum Label {
     Xp,
     Center,
     Info,
+    /// Nome do item em uso ou estado da construção, sobre a hotbar.
+    Hint,
 }
 
 #[derive(Component)]
@@ -37,17 +44,40 @@ enum Bar {
     Cooldown(usize),
 }
 
-/// Ícone e quantidade ligados a um slot do inventário.
+/// Ícone e quantidade de um slot; `true` = hotbar na tela (mostra peças no modo construtor).
 #[derive(Component)]
-struct ItemIcon(usize);
+struct ItemIcon(usize, bool);
 #[derive(Component)]
-struct ItemCount(usize);
+struct ItemCount(usize, bool);
 #[derive(Component)]
 struct CooldownText(usize);
 #[derive(Component)]
 struct InvSlot(usize);
 #[derive(Component)]
 struct InventoryPanel;
+/// Slots 1 a 6 da hotbar na tela.
+#[derive(Component)]
+struct HudSlot(usize);
+/// O slot 7, da mesa de construção.
+#[derive(Component)]
+struct TableSlot;
+/// Linha do inventário com a hotbar de construção.
+#[derive(Component)]
+struct BuildRow;
+#[derive(Component)]
+struct BuildSlot(usize);
+#[derive(Component)]
+struct BuildIcon(usize);
+#[derive(Component)]
+struct CombatPanel;
+#[derive(Component)]
+struct BuildHelp;
+#[derive(Component)]
+struct AttackSlot(usize);
+#[derive(Component)]
+struct AttackName(usize);
+#[derive(Component)]
+struct AttackIcon;
 
 #[derive(Component)]
 struct DamageNumber {
@@ -108,6 +138,59 @@ const DASH: [&str; 8] = [
 const WAVE: [&str; 8] = [
     "...oo...", "...oo...", "...oo...", ".#.oo.#.", "#......#", "#.####.#", ".#....#.", "..####..",
 ];
+const SWORD: [&str; 8] = [
+    "......oo", ".....ooo", "....ooo.", "#..ooo..", ".#ooo...", "..##....", ".##.#...", "##...#..",
+];
+const TABLE: [&str; 8] = [
+    "..o.....", ".ooo..o.", "########", "########", ".#.##.#.", ".#....#.", ".######.", ".#....#.",
+];
+/// Um desenho por peça, na ordem de `PieceKind::ALL`.
+const PIECES: [[&str; 8]; 11] = [
+    [
+        "........", "........", "........", "oooooooo", "########", "########", "#......#",
+        "........",
+    ],
+    [
+        "..oooo..", "...##...", "...##...", "...##...", "...##...", "...##...", "...##...",
+        "..oooo..",
+    ],
+    [
+        "oooooooo", "########", "oooooooo", "########", "oooooooo", "########", "oooooooo",
+        "########",
+    ],
+    [
+        "########", "########", "##oooo##", "##o..o##", "##o..o##", "##oooo##", "########",
+        "########",
+    ],
+    [
+        "########", "########", "##oooo##", "##o..o##", "##o..o##", "##o..o##", "##o..o##",
+        "##o..o##",
+    ],
+    [
+        ".oooooo.", ".######.", ".#oooo#.", ".######.", ".####o#.", ".######.", ".#oooo#.",
+        ".######.",
+    ],
+    [
+        "........", "........", "oooooooo", "########", "........", ".#....#.", ".#....#.",
+        "........",
+    ],
+    [
+        "......oo", ".....o##", "....o##.", "...o##..", "..o##...", ".o##....", "o##.....",
+        "##......",
+    ],
+    [
+        "........", "...oo...", "..o##o..", ".o#..#o.", "o#....#o", "#......#", "........",
+        "........",
+    ],
+    [
+        "........", "......o#", "....oo##", "..oo####", "oo######", "########", "........",
+        "........",
+    ],
+    [
+        "........", "........", "...oo...", "..o##o..", ".o####o.", "o######o", "########",
+        "........",
+    ],
+];
 const LANCE: [&str; 8] = [
     "......oo", ".....o#o", "....##o.", "...##...", "..##....", ".##.....", "##......", "#.......",
 ];
@@ -117,7 +200,14 @@ pub fn plugin(app: &mut App) {
         .add_systems(Startup, build)
         .add_systems(
             Update,
-            (update_hud, update_inventory, drag_items, damage_numbers).in_set(GameSet::Visual),
+            (
+                update_hud,
+                update_action_panels,
+                update_inventory,
+                drag_items,
+                damage_numbers,
+            )
+                .in_set(GameSet::Visual),
         );
 }
 
@@ -175,7 +265,7 @@ fn picture(image: Handle<Image>, size: f32) -> impl Bundle {
 fn bar(parent: &mut ChildSpawnerCommands, kind: Bar, label: Label, color: Color, height: f32) {
     parent.spawn((
         Node {
-            width: px(450),
+            width: px(236),
             height: px(height),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
@@ -209,18 +299,26 @@ fn build(
     if let Err(error) = fonts.insert(AssetId::default(), Font::from_bytes(font.to_vec())) {
         error!("fonte não carregada: {error}");
     }
-    // Ordem de ItemKind::ALL, seguida dos quatro golpes.
-    let art = [
+    // Ordem de ItemKind::index, depois punho, habilidades e mesa.
+    let wood = [190, 135, 75];
+    let art: Vec<_> = [
         (BOTTLE, [210, 45, 60]),
         (BOTTLE, [150, 60, 220]),
         (GEM, [60, 210, 235]),
         (ORE, [130, 130, 145]),
         (RUNE, [190, 140, 60]),
+        (SWORD, [150, 100, 60]),
+    ]
+    .into_iter()
+    .chain(PIECES.map(|rows| (rows, wood)))
+    .chain([
         (FIST, [225, 165, 120]),
         (DASH, [90, 160, 255]),
         (WAVE, [255, 140, 40]),
         (LANCE, [60, 220, 240]),
-    ];
+        (TABLE, wood),
+    ])
+    .collect();
     let icons: Vec<_> = art
         .into_iter()
         .map(|(rows, c)| icon(&mut images, rows, c))
@@ -230,7 +328,7 @@ fn build(
     commands.spawn((
         corner(Some(10.0), Some(12.0), None, None),
         children![text(
-            "WASD mover | Clique: combo | Z X C habilidades\nE inventário | 1-3 usar item | R reiniciar",
+            "WASD mover | Clique: atacar | Z X C habilidades\nE inventário | 1-6 selecionar | 7 construir | F porta | R reiniciar",
             14.0,
             Color::srgb(0.85, 0.85, 0.9)
         )],
@@ -243,7 +341,44 @@ fn build(
         },
         children![(Label::Center, text("", 34.0, GOLD))],
     ));
+    commands.spawn((
+        Node {
+            width: percent(100),
+            justify_content: JustifyContent::Center,
+            ..corner(None, Some(0.0), Some(86.0), None)
+        },
+        children![(Label::Hint, text("", 14.0, Color::WHITE))],
+    ));
 
+    // Inferior esquerdo: nível, HP e EXP.
+    commands
+        .spawn(panel(corner(None, Some(10.0), Some(10.0), None)))
+        .with_children(|p| {
+            p.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: px(5),
+                ..default()
+            })
+            .with_children(|column| {
+                column.spawn((Label::Level, text("", 16.0, GOLD)));
+                bar(
+                    column,
+                    Bar::Hp,
+                    Label::Hp,
+                    Color::srgb(0.7, 0.12, 0.15),
+                    20.0,
+                );
+                bar(
+                    column,
+                    Bar::Xp,
+                    Label::Xp,
+                    Color::srgb(0.45, 0.3, 0.8),
+                    15.0,
+                );
+            });
+        });
+
+    // Centro: hotbar de 7 slots.
     commands
         .spawn(Node {
             width: percent(100),
@@ -251,94 +386,85 @@ fn build(
             ..corner(None, Some(0.0), Some(10.0), None)
         })
         .with_children(|root| {
-            root.spawn((
-                Node {
-                    padding: UiRect::all(px(12)),
-                    column_gap: px(16),
-                    align_items: AlignItems::Center,
-                    border: UiRect::all(px(2)),
-                    border_radius: BorderRadius::all(px(12)),
-                    ..default()
-                },
-                BackgroundColor(PANEL),
-                BorderColor::all(GOLD),
-            ))
-            .with_children(|panel| {
-                panel.spawn((
-                    slot(76.0, GOLD),
-                    children![(Label::Level, text("", 20.0, GOLD))],
-                ));
-                panel
-                    .spawn(Node {
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(6),
-                        ..default()
-                    })
-                    .with_children(|column| {
-                        bar(
-                            column,
-                            Bar::Hp,
-                            Label::Hp,
-                            Color::srgb(0.7, 0.12, 0.15),
-                            22.0,
-                        );
-                        bar(
-                            column,
-                            Bar::Xp,
-                            Label::Xp,
-                            Color::srgb(0.45, 0.3, 0.8),
-                            16.0,
-                        );
-                        column
-                            .spawn(Node {
-                                column_gap: px(5),
-                                justify_content: JustifyContent::Center,
-                                ..default()
-                            })
-                            .with_children(|row| {
-                                for (i, key) in ["LMB", "Z", "X", "C", "1", "2", "3"]
-                                    .into_iter()
-                                    .enumerate()
-                                {
-                                    row.spawn(slot(60.0, DIM)).with_children(|s| {
-                                        if i < 4 {
-                                            s.spawn(picture(icons[5 + i].clone(), 32.0));
-                                        } else {
-                                            s.spawn((
-                                                ItemIcon(i - 4),
-                                                picture(empty.clone(), 32.0),
-                                            ));
-                                            s.spawn((
-                                                ItemCount(i - 4),
-                                                corner(None, None, Some(0.0), Some(3.0)),
-                                                text("", 14.0, Color::WHITE),
-                                            ));
-                                        }
-                                        if (1..4).contains(&i) {
-                                            s.spawn((
-                                                Bar::Cooldown(i - 1),
-                                                Node {
-                                                    width: percent(100),
-                                                    height: percent(0),
-                                                    ..corner(None, Some(0.0), Some(0.0), None)
-                                                },
-                                                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.75)),
-                                            ));
-                                            s.spawn((
-                                                CooldownText(i - 1),
-                                                corner(None, None, Some(1.0), Some(3.0)),
-                                                text(NAMES[i - 1], 10.0, Color::WHITE),
-                                            ));
-                                        }
-                                        s.spawn((
-                                            corner(Some(0.0), Some(3.0), None, None),
-                                            text(key, 12.0, GOLD),
-                                        ));
-                                    });
-                                }
-                            });
+            root.spawn(panel(Node::default())).with_children(|row| {
+                for i in 0..HOTBAR {
+                    row.spawn((HudSlot(i), slot(56.0, DIM))).with_children(|s| {
+                        s.spawn((ItemIcon(i, true), picture(empty.clone(), 32.0)));
+                        s.spawn((
+                            ItemCount(i, true),
+                            corner(None, None, Some(0.0), Some(3.0)),
+                            text("", 13.0, Color::WHITE),
+                        ));
+                        s.spawn(key_label(format!("{}", i + 1)));
                     });
+                }
+                row.spawn((TableSlot, slot(56.0, GOLD))).with_children(|s| {
+                    s.spawn(picture(icons[TABLE_ICON].clone(), 36.0));
+                    s.spawn(key_label("7".into()));
+                    s.spawn((
+                        corner(None, Some(3.0), Some(0.0), None),
+                        text("Construir", 8.0, GOLD),
+                    ));
+                });
             });
+        });
+
+    // Inferior direito: golpes do equipamento e habilidades.
+    commands
+        .spawn((
+            CombatPanel,
+            panel(corner(None, None, Some(10.0), Some(10.0))),
+        ))
+        .with_children(|row| {
+            for i in 0..3 {
+                row.spawn((AttackSlot(i), slot(58.0, DIM)))
+                    .with_children(|s| {
+                        s.spawn((AttackIcon, picture(icons[FIST_ICON].clone(), 28.0)));
+                        s.spawn(key_label("LMB".into()));
+                        s.spawn((
+                            AttackName(i),
+                            corner(None, Some(2.0), Some(0.0), None),
+                            text("", 9.0, Color::WHITE),
+                        ));
+                    });
+            }
+            row.spawn(Node {
+                width: px(4),
+                ..default()
+            });
+            for (i, key) in ["Z", "X", "C"].into_iter().enumerate() {
+                row.spawn(slot(58.0, DIM)).with_children(|s| {
+                    s.spawn(picture(icons[FIST_ICON + 1 + i].clone(), 28.0));
+                    s.spawn((
+                        Bar::Cooldown(i),
+                        Node {
+                            width: percent(100),
+                            height: percent(0),
+                            ..corner(None, Some(0.0), Some(0.0), None)
+                        },
+                        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.75)),
+                    ));
+                    s.spawn((
+                        CooldownText(i),
+                        corner(None, Some(2.0), Some(0.0), None),
+                        text(NAMES[i], 9.0, Color::WHITE),
+                    ));
+                    s.spawn(key_label(key.into()));
+                });
+            }
+        });
+    commands
+        .spawn((
+            BuildHelp,
+            Visibility::Hidden,
+            panel(corner(None, None, Some(10.0), Some(10.0))),
+        ))
+        .with_children(|p| {
+            p.spawn(text(
+                "MODO CONSTRUTOR\nLMB posicionar\nR girar  F porta\n7 sair",
+                13.0,
+                GOLD,
+            ));
         });
 
     commands
@@ -348,7 +474,7 @@ fn build(
             Node {
                 width: percent(100),
                 justify_content: JustifyContent::Center,
-                ..corner(Some(90.0), Some(0.0), None, None)
+                ..corner(Some(50.0), Some(0.0), None, None)
             },
             GlobalZIndex(10),
         ))
@@ -357,8 +483,8 @@ fn build(
                 Node {
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::Center,
-                    row_gap: px(10),
-                    padding: UiRect::all(px(16)),
+                    row_gap: px(8),
+                    padding: UiRect::all(px(12)),
                     border: UiRect::all(px(2)),
                     border_radius: BorderRadius::all(px(12)),
                     ..default()
@@ -367,32 +493,49 @@ fn build(
                 BorderColor::all(GOLD),
             ))
             .with_children(|panel| {
-                panel.spawn(text("INVENTÁRIO (jogo pausado)", 20.0, GOLD));
+                panel.spawn(text("INVENTÁRIO (jogo pausado)", 18.0, GOLD));
                 panel
                     .spawn(Node {
-                        width: px(COLUMNS as f32 * 70.0),
+                        width: px(COLUMNS as f32 * 64.0),
                         flex_wrap: FlexWrap::Wrap,
-                        column_gap: px(6),
-                        row_gap: px(6),
+                        column_gap: px(5),
+                        row_gap: px(5),
                         ..default()
                     })
                     .with_children(|grid| {
                         for i in 0..SLOTS {
                             grid.spawn((
                                 InvSlot(i),
-                                slot(64.0, if i < HOTBAR { GOLD } else { DIM }),
+                                slot(58.0, if i < HOTBAR { GOLD } else { DIM }),
                             ))
                             .with_children(|s| {
-                                s.spawn((ItemIcon(i), picture(empty.clone(), 40.0)));
+                                s.spawn((ItemIcon(i, false), picture(empty.clone(), 36.0)));
                                 s.spawn((
-                                    ItemCount(i),
+                                    ItemCount(i, false),
                                     corner(None, None, Some(1.0), Some(4.0)),
-                                    text("", 15.0, Color::WHITE),
+                                    text("", 14.0, Color::WHITE),
                                 ));
                             });
                         }
                     });
-                panel.spawn((Label::Info, text("", 14.0, Color::WHITE)));
+                panel
+                    .spawn((
+                        BuildRow,
+                        Node {
+                            column_gap: px(5),
+                            ..default()
+                        },
+                    ))
+                    .with_children(|row| {
+                        for i in 0..6 {
+                            row.spawn((BuildSlot(i), slot(52.0, GOLD)))
+                                .with_children(|s| {
+                                    s.spawn((BuildIcon(i), picture(empty.clone(), 32.0)));
+                                    s.spawn(key_label(format!("{}", i + 1)));
+                                });
+                        }
+                    });
+                panel.spawn((Label::Info, text("", 13.0, Color::WHITE)));
                 panel.spawn(text(
                     "Arraste, ou clique na origem e no destino. E / Esc fecha.",
                     12.0,
@@ -403,11 +546,34 @@ fn build(
     commands.insert_resource(Icons(icons));
 }
 
+fn panel(node: Node) -> impl Bundle {
+    (
+        Node {
+            padding: UiRect::all(px(6)),
+            column_gap: px(4),
+            align_items: AlignItems::Center,
+            border: UiRect::all(px(2)),
+            border_radius: BorderRadius::all(px(10)),
+            ..node
+        },
+        BackgroundColor(PANEL),
+        BorderColor::all(GOLD),
+    )
+}
+
+fn key_label(key: String) -> impl Bundle {
+    (
+        corner(Some(0.0), Some(3.0), None, None),
+        text(key, 11.0, GOLD),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_hud(
     time: Res<Time>,
     progression: Res<Progression>,
     inventory: Res<Inventory>,
+    build: Res<BuildState>,
     icons: Res<Icons>,
     mut banner: ResMut<Banner>,
     player: Query<(&Health, &Abilities, Has<Dead>), With<Player>>,
@@ -439,11 +605,24 @@ fn update_hud(
             Bar::Cooldown(i) => node.height = percent(abilities.cooldown[i] / COOLDOWNS[i] * 100.0),
         }
     }
+    let hint = if build.active {
+        match (build.piece(), build.preview) {
+            (Some(piece), preview) => {
+                let left = inventory.count(ItemKind::Piece(piece));
+                let status = preview.and_then(|p| p.check.err()).unwrap_or("");
+                format!("{} x{left}  {status}", piece.name())
+            }
+            (None, _) => "Slot vazio: abra o inventário (E)".into(),
+        }
+    } else {
+        inventory.slots[inventory.active].map_or("Desarmado".into(), |s| s.kind.name().to_string())
+    };
     for (label, mut text) in &mut labels {
         let value = match label {
-            Label::Level => format!("NV {}", progression.level),
+            Label::Level => format!("NÍVEL {}", progression.level),
             Label::Hp => format!("HP {:.0} / {:.0}", health.current.ceil(), health.max),
             Label::Xp => format!("EXP {} / {}", progression.xp, progression.xp_to_next()),
+            Label::Hint => hint.clone(),
             Label::Center if dead => "VOCÊ CAIU - pressione R".into(),
             Label::Center if banner.time > 0.0 => format!("NÍVEL {}!", banner.level),
             Label::Center => String::new(),
@@ -461,28 +640,114 @@ fn update_hud(
             NAMES[*i].into()
         };
     }
-    for (ItemIcon(i), mut image) in &mut item_icons {
-        match inventory.slots[*i] {
-            Some(stack) => {
-                let index = ItemKind::ALL
-                    .iter()
-                    .position(|k| *k == stack.kind)
-                    .unwrap_or(0);
-                image.image = icons.0[index].clone();
-                image.color = Color::WHITE;
+    // Na tela, os slots 1 a 6 mostram peças no modo construtor.
+    let shown = |i: usize| -> Option<(ItemKind, u32)> {
+        let kind = ItemKind::Piece(build.bar[i]?);
+        Some((kind, inventory.count(kind)))
+    };
+    let content = |i: usize, hud: bool| -> Option<(ItemKind, u32)> {
+        if hud && build.active {
+            shown(i)
+        } else {
+            inventory.slots[i].map(|s| (s.kind, s.quantity))
+        }
+    };
+    for (ItemIcon(i, hud), mut image) in &mut item_icons {
+        match content(*i, *hud) {
+            Some((kind, quantity)) => {
+                image.image = icons.0[kind.index()].clone();
+                image.color = if quantity == 0 {
+                    Color::srgba(1.0, 1.0, 1.0, 0.25)
+                } else {
+                    Color::WHITE
+                };
             }
             None => image.color = Color::NONE,
         }
     }
-    for (ItemCount(i), mut text) in &mut counts {
-        text.0 = inventory.slots[*i].map_or(String::new(), |s| s.quantity.to_string());
+    for (ItemCount(i, hud), mut text) in &mut counts {
+        text.0 = content(*i, *hud).map_or(String::new(), |(_, q)| q.to_string());
     }
 }
 
+/// Destaques da hotbar, golpes do equipamento e troca de painel no modo construtor.
+#[allow(clippy::type_complexity)]
+fn update_action_panels(
+    inventory: Res<Inventory>,
+    build: Res<BuildState>,
+    icons: Res<Icons>,
+    player: Query<&Player>,
+    mut borders: Query<
+        (
+            &mut BorderColor,
+            Option<&HudSlot>,
+            Option<&TableSlot>,
+            Option<&AttackSlot>,
+        ),
+        Or<(With<HudSlot>, With<TableSlot>, With<AttackSlot>)>,
+    >,
+    mut names: Query<(&AttackName, &mut Text)>,
+    mut attack_icons: Query<&mut ImageNode, With<AttackIcon>>,
+    mut combat: Query<&mut Visibility, (With<CombatPanel>, Without<BuildHelp>)>,
+    mut help: Query<&mut Visibility, With<BuildHelp>>,
+) {
+    let Ok(player) = player.single() else {
+        return;
+    };
+    let weapon = inventory.weapon();
+    let step = player.combo.current.as_ref().map(|s| s.step);
+    for (mut border, hud, table, attack) in &mut borders {
+        let selected = if build.active {
+            build.selected
+        } else {
+            inventory.active
+        };
+        let color = match (hud, table, attack) {
+            (Some(HudSlot(i)), ..) if *i == selected => Color::WHITE,
+            (_, Some(_), _) if build.active => Color::WHITE,
+            (_, Some(_), _) => GOLD,
+            (.., Some(AttackSlot(i))) if step == Some(*i) => Color::WHITE,
+            _ => DIM,
+        };
+        *border = BorderColor::all(color);
+    }
+    for (AttackName(i), mut text) in &mut names {
+        let name = weapon.attack_names()[*i];
+        if text.0 != name {
+            text.0 = name.into();
+        }
+    }
+    let index = match weapon {
+        Weapon::Sword => ItemKind::Sword.index(),
+        Weapon::Unarmed => FIST_ICON,
+    };
+    for mut image in &mut attack_icons {
+        image.image = icons.0[index].clone();
+    }
+    let visible = |yes: bool| {
+        if yes {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        }
+    };
+    for mut v in &mut combat {
+        *v = visible(!build.active);
+    }
+    for mut v in &mut help {
+        *v = visible(build.active);
+    }
+}
+
+#[allow(clippy::type_complexity)]
 fn update_inventory(
     open: Res<InventoryOpen>,
     inventory: Res<Inventory>,
+    build: Res<BuildState>,
+    icons: Res<Icons>,
     mut panel: Query<&mut Visibility, With<InventoryPanel>>,
+    mut row: Query<&mut Node, With<BuildRow>>,
+    mut build_icons: Query<(&BuildIcon, &mut ImageNode)>,
     mut slots: Query<(&InvSlot, &mut BorderColor)>,
     mut labels: Query<(&Label, &mut Text)>,
 ) {
@@ -492,6 +757,22 @@ fn update_inventory(
         } else {
             Visibility::Hidden
         };
+    }
+    for mut node in &mut row {
+        node.display = if build.active {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    for (BuildIcon(i), mut image) in &mut build_icons {
+        match build.bar[*i] {
+            Some(piece) => {
+                image.image = icons.0[ItemKind::Piece(piece).index()].clone();
+                image.color = Color::WHITE;
+            }
+            None => image.color = Color::NONE,
+        }
     }
     for (InvSlot(i), mut border) in &mut slots {
         let color = if inventory.selected == Some(*i) {
@@ -503,13 +784,18 @@ fn update_inventory(
         };
         *border = BorderColor::all(color);
     }
-    let info = inventory.selected.and_then(|i| inventory.slots[i]).map_or(
-        "Slots dourados = atalhos 1, 2 e 3".into(),
-        |s| match s.kind.heal() {
+    let default = if build.active {
+        "Leve uma peça até a fileira de construção"
+    } else {
+        "Slots dourados = atalhos 1 a 6"
+    };
+    let info = inventory
+        .selected
+        .and_then(|i| inventory.slots[i])
+        .map_or(default.into(), |s| match s.kind.heal() {
             Some(heal) => format!("{} x{} (cura {heal:.0})", s.kind.name(), s.quantity),
             None => format!("{} x{}", s.kind.name(), s.quantity),
-        },
-    );
+        });
     for (label, mut text) in &mut labels {
         if *label == Label::Info && text.0 != info {
             text.0.clone_from(&info);
@@ -522,6 +808,8 @@ fn drag_items(
     open: Res<InventoryOpen>,
     window: Query<&Window, With<PrimaryWindow>>,
     slots: Query<(&InvSlot, &ComputedNode, &UiGlobalTransform)>,
+    build_slots: Query<(&BuildSlot, &ComputedNode, &UiGlobalTransform)>,
+    mut build: ResMut<BuildState>,
     mut inventory: ResMut<Inventory>,
 ) {
     let cursor = window
@@ -539,7 +827,14 @@ fn drag_items(
         inventory.dragging = hovered;
     }
     if mouse.just_released(MouseButton::Left) {
-        inventory.release(hovered);
+        let over_build = build_slots
+            .iter()
+            .find(|(_, node, transform)| node.contains_point(**transform, cursor))
+            .map(|(slot, ..)| slot.0);
+        match over_build {
+            Some(slot) if build.active => inventory.assign_build(slot, &mut build),
+            _ => inventory.release(hovered),
+        }
     }
 }
 

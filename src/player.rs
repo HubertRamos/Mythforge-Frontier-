@@ -2,6 +2,7 @@ use bevy::{prelude::*, window::PrimaryWindow};
 
 use crate::{
     abilities::{Abilities, Skill},
+    building::{self, Structure},
     combat::Combo,
     common::*,
     config::*,
@@ -27,7 +28,14 @@ pub struct Intent {
     pub aim: Option<Vec3>,
     pub use_slot: Option<usize>,
     pub restart: bool,
+    pub toggle_build: bool,
+    pub rotate: bool,
+    pub interact: bool,
 }
+
+/// Posição do quadro anterior, para a colisão não atravessar paredes.
+#[derive(Component)]
+pub struct LastPosition(Vec3);
 
 pub const PLAYER_START: Vec3 = Vec3::new(4.0, 0.0, 4.0);
 
@@ -84,9 +92,19 @@ fn read_controls(
     }
     intent.attack = mouse.just_pressed(MouseButton::Left);
     intent.ability = [KeyCode::KeyZ, KeyCode::KeyX, KeyCode::KeyC].map(|k| keys.just_pressed(k));
-    intent.use_slot = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3]
-        .iter()
-        .position(|k| keys.just_pressed(*k));
+    intent.toggle_build = keys.just_pressed(KeyCode::Digit7);
+    intent.rotate = keys.just_pressed(KeyCode::KeyR);
+    intent.interact = keys.just_pressed(KeyCode::KeyF);
+    intent.use_slot = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+    ]
+    .iter()
+    .position(|k| keys.just_pressed(*k));
     intent.aim = window
         .single()
         .ok()
@@ -116,8 +134,11 @@ fn move_player(
 
 /// Aplica empurrões, separa os corpos, respeita as paredes e gira os modelos.
 fn settle_bodies(
+    mut commands: Commands,
     time: Res<Time>,
     mut bodies: Query<(&mut Transform, &Facing, &mut Reaction, Has<Dead>)>,
+    structures: Query<&Structure>,
+    mut last: Query<(Entity, Option<&mut LastPosition>), With<Reaction>>,
 ) {
     let dt = time.delta_secs();
     for (mut transform, facing, mut reaction, _) in &mut bodies {
@@ -146,6 +167,26 @@ fn settle_bodies(
         transform.translation.x = transform.translation.x.clamp(-limit, limit);
         transform.translation.z = transform.translation.z.clamp(-limit, limit);
     }
+    // Paredes, pilares e portas; fundações elevam o piso.
+    let all: Vec<Structure> = structures.iter().copied().collect();
+    let rects = building::solids(&all);
+    for (entity, previous) in &mut last {
+        let Ok((mut transform, ..)) = bodies.get_mut(entity) else {
+            continue;
+        };
+        let now = transform.translation;
+        let from = previous.as_ref().map_or(now, |p| p.0);
+        let at = building::sweep(from.xz(), now.xz(), BODY_RADIUS, &rects);
+        transform.translation = Vec3::new(at.x, building::floor_height(now, &all), at.y);
+        match previous {
+            Some(mut previous) => previous.0 = transform.translation,
+            None => {
+                commands
+                    .entity(entity)
+                    .insert(LastPosition(transform.translation));
+            }
+        }
+    }
 }
 
 /// R reinicia a arena depois de morrer. Nível e itens são mantidos.
@@ -165,13 +206,16 @@ fn restart(
     for enemy in &enemies {
         commands.entity(enemy).despawn();
     }
-    commands.entity(entity).remove::<Dead>().insert((
-        Player::default(),
-        Abilities::default(),
-        Health::full(health.max),
-        Reaction::default(),
-        Transform::from_translation(PLAYER_START),
-    ));
+    commands
+        .entity(entity)
+        .remove::<(Dead, LastPosition)>()
+        .insert((
+            Player::default(),
+            Abilities::default(),
+            Health::full(health.max),
+            Reaction::default(),
+            Transform::from_translation(PLAYER_START),
+        ));
     // Cancela um reaparecimento pendente para não criar dois inimigos.
     *spawner = Spawner::default();
     spawn_enemy(&mut commands, 0);

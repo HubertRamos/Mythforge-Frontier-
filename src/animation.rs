@@ -3,6 +3,7 @@ use bevy::prelude::*;
 
 use crate::{
     abilities::SkillKind,
+    combat::Weapon,
     common::*,
     config::*,
     enemy::Enemy,
@@ -96,18 +97,39 @@ fn player_pose(player: &Player, time: f32) -> Pose {
             }
         }
     } else if let Some(swing) = &player.combo.current {
-        let def = COMBO[swing.step];
+        let def = player.combo.weapon.attacks()[swing.step];
         let (w, s) = envelope(swing.time, def.active, def.duration);
-        match swing.step {
+        match (player.combo.weapon, swing.step) {
+            // Corte: da direita para a esquerda.
+            (Weapon::Sword, 0) => {
+                p.arm_r = Vec3::new(-1.5 * (w + s), -1.1 * w + 1.0 * s, 0.0);
+                p.torso.y = -0.5 * w + 0.6 * s;
+                p.offset.z = 0.2 * s;
+            }
+            // Revés: da esquerda para a direita.
+            (Weapon::Sword, 1) => {
+                p.arm_r = Vec3::new(-1.5 * (w + s), 1.0 * w - 1.1 * s, 0.0);
+                p.torso.y = 0.6 * w - 0.6 * s;
+                p.offset.z = 0.3 * s;
+            }
+            // Estocada com passo à frente.
+            (Weapon::Sword, _) => {
+                p.arm_r.x = 0.5 * w - 1.55 * s;
+                p.torso.y = -0.6 * w + 0.3 * s;
+                p.body.x = 0.3 * s;
+                p.leg_r.x = -0.7 * s;
+                p.leg_l.x = 0.5 * s;
+                p.offset.z = 0.5 * s;
+            }
             // Soco direto de direita.
-            0 => {
+            (_, 0) => {
                 p.arm_r.x = 0.7 * w - 1.6 * s;
                 p.arm_l.x = -0.9;
                 p.torso.y = -0.4 * w + 0.45 * s;
                 p.offset.z = 0.2 * s;
             }
             // Cruzado de esquerda com giro do tronco.
-            1 => {
+            (_, 1) => {
                 p.arm_l.x = 0.4 * w - 1.6 * s;
                 p.arm_l.z = 0.9 * w - 0.5 * s;
                 p.arm_r.x = -0.9;

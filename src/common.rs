@@ -63,6 +63,7 @@ pub enum Sfx {
     Death,
     LevelUp,
     Potion,
+    Build,
 }
 
 /// Pedidos de efeito visual feitos pela lógica.

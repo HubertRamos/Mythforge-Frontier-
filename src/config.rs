@@ -48,6 +48,12 @@ pub const COMBO: [AttackDef; 3] = [
     attack(0.34, (0.12, 0.21), 14.0, 1.05, 0.75, 3.0, 0.20),
     attack(0.56, (0.24, 0.36), 30.0, 1.25, 1.00, 10.0, 0.60),
 ];
+/// Corte, revés, estocada.
+pub const SWORD_COMBO: [AttackDef; 3] = [
+    attack(0.36, (0.14, 0.23), 18.0, 1.45, 0.90, 2.5, 0.20),
+    attack(0.38, (0.14, 0.24), 20.0, 1.45, 0.90, 3.0, 0.25),
+    attack(0.52, (0.22, 0.32), 34.0, 1.90, 0.70, 8.0, 0.55),
+];
 /// Tempo para clicar de novo depois que um golpe termina.
 pub const COMBO_WINDOW: f32 = 0.55;
 
