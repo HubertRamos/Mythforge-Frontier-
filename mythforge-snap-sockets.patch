@@ -1,0 +1,3196 @@
+diff --git a/README.md b/README.md
+index 37aa8cd..7263e68 100644
+--- a/README.md
++++ b/README.md
+@@ -47,9 +47,21 @@ mostrar peças; para trocar, abra o inventário (E) e leve uma peça até a file
+ construção. A prévia fica verde quando a posição é válida e vermelha quando não é, com o
+ motivo acima da hotbar. Cada peça posta sai do inventário.
+ 
+-- Fundações vão no chão, em grade de 3 m. Pilares e paredes exigem fundação.
+-- A porta exige um batente. Tetos exigem parede ou pilar (ou um teto vizinho apoiado).
+-- O triângulo se ajusta à ponta do teto `/\`; coloque o teto antes dele.
++As peças se encaixam por sockets, como no MythForge original: cada peça declara os pontos
++onde aceita outras, já na orientação dela (não há grade global). O cursor acerta o volume
++real das estruturas e a peça apontada tem prioridade. Para pôr algo em cima, mire na peça
++que vai sustentar (o topo da parede, por exemplo).
++
++- **G** alterna encaixe automático e posicionamento livre. O HUD mostra o socket usado; a
++  prévia fica verde (encaixada), azul (válida, sem encaixe) ou vermelha (inválida).
++- **R** gira: 90° ou 180° conforme o socket, 22,5° fora do encaixe.
++- Fundações, pilares e paredes podem assentar no terreno. As demais precisam de apoio, também
++  no modo livre.
++- Pisos ("teto reto") avançam até três vãos além do apoio.
++- A porta exige um batente. O triângulo se ajusta à ponta do teto `/\\`; coloque o teto antes.
++
++Os sockets ficam em `src/building/catalog.rs`, a busca em `snap.rs`, suporte e colisão em
++`rules.rs` e o raio do cursor em `raycast.rs`.
+ 
+ ## Organização
+ 
+@@ -58,7 +70,7 @@ motivo acima da hotbar. Cada peça posta sai do inventário.
+ | `config.rs` | Todo o balanceamento |
+ | `player.rs`, `combat.rs`, `abilities.rs`, `enemy.rs` | Regras de jogo |
+ | `progression.rs`, `inventory.rs` | EXP, níveis e itens |
+-| `building.rs`, `building_view.rs` | Encaixe e regras de construção; malhas e prévia |
++| `building.rs`, `building/`, `building_view.rs` | Encaixe e regras de construção; malhas e prévia |
+ | `voxel_models.rs`, `animation.rs`, `arena.rs`, `camera.rs` | Cena 3D |
+ | `ui.rs`, `effects.rs`, `audio.rs` | HUD, efeitos e som |
+ 
+@@ -72,7 +84,8 @@ e cada parte do corpo é uma única malha só com as faces visíveis.
+ ## Limitações conhecidas
+ 
+ - Um inimigo por vez, sem desvio de obstáculos (ele desliza nas paredes, mas não contorna).
+-- Construção com um só andar, sem demolir peças nem repor estoque.
++- Remover o apoio de uma construção não derruba o que estava sobre ele.
++- Peças largas (vários vãos) são suportadas pelo encaixe, mas o jogo ainda não tem nenhuma.
+ - Não há ferramentas; a única arma é a Espada de Ferro.
+ - Nada é salvo entre execuções.
+ - Sem menu, pausa dedicada, controle (gamepad) ou remapeamento de teclas.
+diff --git a/src/abilities.rs b/src/abilities.rs
+index a292fd6..09facb0 100644
+--- a/src/abilities.rs
++++ b/src/abilities.rs
+@@ -215,7 +215,10 @@ fn move_bolts(
+         let steps = (travel / 0.4).ceil().max(1.0) as u32;
+         for _ in 0..steps {
+             transform.translation += bolt.dir * travel / steps as f32;
+-            if walls.iter().any(|r| r.contains(transform.translation.xz())) {
++            if walls
++                .iter()
++                .any(|r| r.distance(transform.translation.xz()) <= 0.0)
++            {
+                 bolt.life = 0.0;
+                 break;
+             }
+diff --git a/src/building.rs b/src/building.rs
+index c3d10af..a4380ae 100644
+--- a/src/building.rs
++++ b/src/building.rs
+@@ -1,4 +1,9 @@
+-//! Construção modular: grade, encaixes, validação, colisão e consumo de peças.
++//! Construção modular: peças, encaixes por sockets, validação, colisão e consumo.
++//!
++//! - `catalog`: peças e sockets (dados);
++//! - `snap`: busca de encaixes e múltiplos apoios;
++//! - `rules`: sobreposição, duplicação e suporte estrutural;
++//! - `raycast`: o que o cursor está apontando.
+ use bevy::prelude::*;
+ 
+ use crate::{
+@@ -8,19 +13,33 @@ use crate::{
+     player::{Intent, Player},
+ };
+ 
++pub mod catalog;
++pub mod raycast;
++pub mod rules;
++pub mod snap;
++
++use snap::{Anchors, Candidate, Placed, Pose};
++
+ /// Lado de uma fundação, em metros (12 voxels de 0,25).
+ pub const CELL: f32 = 3.0;
+ pub const FLOOR: f32 = 0.25;
+ pub const WALL_HEIGHT: f32 = 3.0;
+-/// Altura em que tetos e triângulos se apoiam.
++/// Altura em que tetos e triângulos se apoiam no primeiro andar.
+ pub const UPPER: f32 = FLOOR + WALL_HEIGHT;
+ pub const BUILD_REACH: f32 = 9.0;
+ pub const DOOR_REACH: f32 = 2.4;
+ /// Metade da largura do vão da porta.
+ const OPENING: f32 = 0.75;
+ const HALF_THICK: f32 = 0.25;
+-/// Células válidas em cada eixo (a arena vai de -12 a 12 m).
+-const CELLS: std::ops::Range<i32> = -4..4;
++/// Passo de rotação fora do encaixe (22,5°).
++pub const FREE_STEP: f32 = std::f32::consts::FRAC_PI_8;
++const TURNS: u8 = 16;
++
++/// Gira um vetor do plano (x, z) como `Quat::from_rotation_y(yaw)`.
++pub fn rotate_xz(v: Vec2, yaw: f32) -> Vec2 {
++    let (sin, cos) = yaw.sin_cos();
++    Vec2::new(v.x * cos + v.y * sin, -v.x * sin + v.y * cos)
++}
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+ pub enum PieceKind {
+@@ -80,216 +99,6 @@ impl PieceKind {
+     }
+ }
+ 
+-/// Eixo ao longo do qual uma aresta da grade corre.
+-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+-pub enum Axis {
+-    X,
+-    Z,
+-}
+-
+-impl Axis {
+-    fn step(self) -> IVec2 {
+-        match self {
+-            Self::X => IVec2::X,
+-            Self::Z => IVec2::Y,
+-        }
+-    }
+-}
+-
+-/// Onde a peça se encaixa. Os vetores são índices da grade (x, z).
+-#[derive(Clone, Copy, PartialEq, Debug)]
+-pub enum Anchor {
+-    Cell(IVec2),
+-    Corner(IVec2),
+-    /// Aresta que começa no vértice dado.
+-    Edge(IVec2, Axis),
+-    /// Duas arestas seguidas a partir do vértice dado.
+-    Span(IVec2, Axis),
+-    /// Posição contínua com validação normal (fallback do snap automático).
+-    World(Vec2),
+-    /// Posição contínua sem assistência nem exigência de suporte (modo livre).
+-    Free(Vec2),
+-}
+-
+-impl Anchor {
+-    /// Centro da peça no plano XZ, em metros.
+-    pub fn center(self) -> Vec2 {
+-        match self {
+-            Self::Cell(c) => (c.as_vec2() + 0.5) * CELL,
+-            Self::Corner(v) => v.as_vec2() * CELL,
+-            Self::Edge(v, axis) => (v.as_vec2() + axis.step().as_vec2() * 0.5) * CELL,
+-            Self::Span(v, axis) => (v + axis.step()).as_vec2() * CELL,
+-            Self::World(point) | Self::Free(point) => point,
+-        }
+-    }
+-
+-    fn edges(self) -> Vec<(IVec2, Axis)> {
+-        match self {
+-            Self::Edge(v, a) => vec![(v, a)],
+-            Self::Span(v, a) => vec![(v, a), (v + a.step(), a)],
+-            Self::World(_) | Self::Free(_) => Vec::new(),
+-            _ => Vec::new(),
+-        }
+-    }
+-
+-    fn inside_arena(self) -> bool {
+-        let cell = |c: IVec2| CELLS.contains(&c.x) && CELLS.contains(&c.y);
+-        let vertex = |v: IVec2| {
+-            (CELLS.start..=CELLS.end).contains(&v.x) && (CELLS.start..=CELLS.end).contains(&v.y)
+-        };
+-        match self {
+-            Self::Cell(c) => cell(c),
+-            Self::Corner(v) => vertex(v),
+-            Self::World(p) | Self::Free(p) => {
+-                p.abs().cmple(Vec2::splat(CELLS.end as f32 * CELL)).all()
+-            }
+-            _ => self
+-                .edges()
+-                .iter()
+-                .all(|(v, a)| vertex(*v) && vertex(*v + a.step())),
+-        }
+-    }
+-}
+-
+-/// Converte o ponto sob o cursor no encaixe compatível com a peça.
+-pub fn snap(kind: PieceKind, point: Vec2) -> Anchor {
+-    let u = point / CELL;
+-    let edge = || {
+-        let off = (u - u.round()).abs();
+-        if off.x < off.y {
+-            (IVec2::new(u.x.round() as i32, u.y.floor() as i32), Axis::Z)
+-        } else {
+-            (IVec2::new(u.x.floor() as i32, u.y.round() as i32), Axis::X)
+-        }
+-    };
+-    match kind {
+-        PieceKind::Foundation | PieceKind::Ceiling | PieceKind::Slope | PieceKind::DoubleSlope => {
+-            Anchor::Cell(u.floor().as_ivec2())
+-        }
+-        PieceKind::Pillar => Anchor::Corner(u.round().as_ivec2()),
+-        _ => {
+-            let (v, axis) = edge();
+-            Anchor::Edge(v, axis)
+-        }
+-    }
+-}
+-
+-/// Rotaciona uma coordenada local XZ conforme a orientação da estrutura.
+-fn rotate_local(point: Vec2, rot: u8) -> Vec2 {
+-    Mat2::from_angle(std::f32::consts::FRAC_PI_2 * f32::from(rot % 4)) * point
+-}
+-
+-/// Procura sockets geométricos nas estruturas existentes. O ponto livre continua
+-/// sendo o fallback; o snap só intervém quando encontra uma conexão compatível.
+-pub fn find_auto_snap(
+-    kind: PieceKind,
+-    point: Vec2,
+-    requested_rot: u8,
+-    level: i32,
+-    all: &[Structure],
+-) -> Option<(Vec2, u8)> {
+-    let mut best: Option<(Vec2, u8, f32)> = None;
+-    let mut consider = |candidate: Vec2, rot: u8, radius: f32| {
+-        let distance = candidate.distance(point);
+-        if distance <= radius && best.is_none_or(|(_, _, score)| distance < score) {
+-            best = Some((candidate, rot % 4, distance));
+-        }
+-    };
+-
+-    for host in all {
+-        let center = host.anchor.center();
+-        let host_rot = host.rot % 4;
+-        match kind {
+-            PieceKind::Foundation if host.kind == PieceKind::Foundation => {
+-                // Quatro sockets laterais: fundações vizinhas ficam encostadas,
+-                // mesmo quando a primeira foi posicionada fora da grade.
+-                for offset in [
+-                    Vec2::new(CELL, 0.0),
+-                    Vec2::new(-CELL, 0.0),
+-                    Vec2::new(0.0, CELL),
+-                    Vec2::new(0.0, -CELL),
+-                ] {
+-                    consider(
+-                        center + rotate_local(offset, host_rot),
+-                        host_rot.wrapping_add(requested_rot),
+-                        2.0,
+-                    );
+-                }
+-            }
+-            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway
+-                if host.kind == PieceKind::Foundation && level == 0 =>
+-            {
+-                // Quatro sockets de borda no topo da fundação.
+-                for (offset, edge_rot) in [
+-                    (Vec2::new(0.0, -CELL * 0.5), 0),
+-                    (Vec2::new(0.0, CELL * 0.5), 0),
+-                    (Vec2::new(-CELL * 0.5, 0.0), 1),
+-                    (Vec2::new(CELL * 0.5, 0.0), 1),
+-                ] {
+-                    consider(
+-                        center + rotate_local(offset, host_rot),
+-                        host_rot
+-                            .wrapping_add(edge_rot)
+-                            .wrapping_add((requested_rot % 2) * 2),
+-                        1.85,
+-                    );
+-                }
+-            }
+-            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway
+-                if host.kind.is_wall() && host.level + 1 == level =>
+-            {
+-                // Socket superior da parede: permite empilhar o próximo nível.
+-                consider(center, host.rot.wrapping_add((requested_rot % 2) * 2), 1.5);
+-            }
+-            PieceKind::Pillar if host.kind == PieceKind::Foundation && level == 0 => {
+-                // Quatro sockets de canto, alinhados à rotação da fundação.
+-                for offset in [
+-                    Vec2::new(-CELL * 0.5, -CELL * 0.5),
+-                    Vec2::new(CELL * 0.5, -CELL * 0.5),
+-                    Vec2::new(-CELL * 0.5, CELL * 0.5),
+-                    Vec2::new(CELL * 0.5, CELL * 0.5),
+-                ] {
+-                    consider(
+-                        center + rotate_local(offset, host_rot),
+-                        host_rot.wrapping_add(requested_rot),
+-                        1.55,
+-                    );
+-                }
+-            }
+-            PieceKind::Pillar if host.kind == PieceKind::Pillar && host.level + 1 == level => {
+-                consider(center, host.rot, 1.5);
+-            }
+-            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway
+-                if host.kind.is_wall() && host.level == level =>
+-            {
+-                let direction = rotate_local(Vec2::X, host.rot) * (CELL * 0.5);
+-                consider(
+-                    center + direction,
+-                    host.rot.wrapping_add((requested_rot % 2) * 2),
+-                    1.55,
+-                );
+-                consider(
+-                    center - direction,
+-                    host.rot.wrapping_add((requested_rot % 2) * 2),
+-                    1.55,
+-                );
+-            }
+-            PieceKind::Pillar if host.kind.is_wall() && host.level == level => {
+-                let direction = rotate_local(Vec2::X, host.rot) * (CELL * 0.5);
+-                consider(center + direction, host.rot, 1.55);
+-                consider(center - direction, host.rot, 1.55);
+-            }
+-            PieceKind::Door if host.kind == PieceKind::Doorway && host.level == level => {
+-                consider(center, host.rot.wrapping_add(requested_rot), 1.25);
+-            }
+-            // Tetos e telhados mantêm a grade modular já usada pelo protótipo.
+-            _ => {}
+-        }
+-    }
+-
+-    best.map(|(position, rot, _)| (position, rot))
+-}
+-
+ /// A câmera isométrica olha na direção (-1,-1,-1): o ponto do chão sob o cursor
+ /// deslocado em (h, h) é o ponto do plano de altura `h` sob o mesmo cursor.
+ pub fn aim_at_height(ground: Vec3, height: f32) -> Vec2 {
+@@ -299,141 +108,123 @@ pub fn aim_at_height(ground: Vec3, height: f32) -> Vec2 {
+ #[derive(Component, Clone, Copy, PartialEq, Debug)]
+ pub struct Structure {
+     pub kind: PieceKind,
+-    pub anchor: Anchor,
+-    /// Quartos de volta.
+-    pub rot: u8,
+-    /// Nível vertical: 0 é o térreo; cada nível acrescenta uma altura de parede.
+-    pub level: i32,
++    /// Centro da base, em metros.
++    pub pos: Vec3,
++    /// Rotação em torno de Y, em radianos.
++    pub yaw: f32,
+     /// Só para portas.
+     pub open: bool,
+-    /// Triângulo pequeno, que fecha a ponta de um teto /\.
++    /// Triângulo pequeno, que fecha a ponta de um teto /\\.
+     pub small: bool,
+ }
+ 
++/// Caixa girada no plano XZ que bloqueia corpos, golpes e projéteis.
++#[derive(Clone, Copy, Debug)]
++pub struct Solid {
++    pub center: Vec2,
++    pub half: Vec2,
++    pub yaw: f32,
++}
++
++impl Solid {
++    fn local(&self, p: Vec2) -> Vec2 {
++        rotate_xz(p - self.center, -self.yaw)
++    }
++
++    pub fn distance(&self, p: Vec2) -> f32 {
++        let local = self.local(p);
++        local.distance(local.clamp(-self.half, self.half))
++    }
++}
++
+ impl Structure {
+-    pub fn new(kind: PieceKind, anchor: Anchor, rot: u8) -> Self {
++    pub fn new(kind: PieceKind, pos: Vec3, yaw: f32) -> Self {
+         Self {
+             kind,
+-            anchor,
+-            rot,
+-            level: 0,
++            pos,
++            yaw,
+             open: false,
+             small: false,
+         }
+     }
+ 
+-    pub fn new_at_level(kind: PieceKind, anchor: Anchor, rot: u8, level: i32) -> Self {
+-        Self {
+-            level,
+-            ..Self::new(kind, anchor, rot)
++    pub fn pose(&self) -> Pose {
++        Pose {
++            pos: self.pos,
++            yaw: self.yaw,
+         }
+     }
+ 
+-    pub fn yaw(&self) -> f32 {
+-        use std::f32::consts::{FRAC_PI_2, PI};
+-        if matches!(self.anchor, Anchor::Free(_) | Anchor::World(_)) {
+-            return -FRAC_PI_2 * f32::from(self.rot % 4);
+-        }
+-        match self.anchor {
+-            Anchor::Edge(_, axis) | Anchor::Span(_, axis) => {
+-                let base = if axis == Axis::Z { -FRAC_PI_2 } else { 0.0 };
+-                base + PI * f32::from(self.rot % 2)
+-            }
+-            _ => -FRAC_PI_2 * f32::from(self.rot),
+-        }
++    pub fn center(&self) -> Vec2 {
++        self.pos.xz()
+     }
+ 
+-    /// Caixas (plano XZ) que bloqueiam corpos, golpes e projéteis no térreo.
+-    pub fn solids(&self) -> Vec<Rect> {
+-        let c = self.anchor.center();
+-        let along = |axis: Axis, from: f32, to: f32| {
+-            let (a, t) = (axis.step().as_vec2(), Vec2::splat(HALF_THICK));
+-            let t = t * (Vec2::ONE - a);
+-            Rect::from_corners(c + a * from - t, c + a * to + t)
++    pub fn solids(&self) -> Vec<Solid> {
++        let h = CELL / 2.0;
++        // Trechos (centro, meia largura) ao longo do X local.
++        let jamb = (h - OPENING) / 2.0;
++        let parts: &[(f32, f32)] = match self.kind {
++            PieceKind::Wall | PieceKind::WindowWall => &[(0.0, h)],
++            PieceKind::Doorway => &[(-OPENING - jamb, jamb), (OPENING + jamb, jamb)],
++            PieceKind::Door if !self.open => &[(0.0, OPENING)],
++            PieceKind::Pillar => &[(0.0, HALF_THICK)],
++            _ => &[],
+         };
+-        let half = CELL / 2.0;
+-        match (self.kind, self.anchor) {
+-            (PieceKind::Wall | PieceKind::WindowWall, Anchor::Edge(_, a)) => {
+-                vec![along(a, -half, half)]
+-            }
+-            (PieceKind::Doorway, Anchor::Edge(_, a)) => {
+-                vec![along(a, -half, -OPENING), along(a, OPENING, half)]
+-            }
+-            (PieceKind::Door, Anchor::Edge(_, a)) if !self.open => {
+-                vec![along(a, -OPENING, OPENING)]
+-            }
+-            (PieceKind::Pillar, _) => {
+-                vec![Rect::from_center_half_size(c, Vec2::splat(HALF_THICK))]
+-            }
+-            (PieceKind::Doorway, Anchor::Free(_) | Anchor::World(_)) => {
+-                let angle = self.yaw();
+-                let along = Vec2::new(angle.cos(), -angle.sin());
+-                let normal = Vec2::new(-along.y, along.x) * HALF_THICK;
+-                let half = along * (CELL / 2.0);
+-                vec![
+-                    Rect::from_corners(c - half - normal, c - along * OPENING + normal),
+-                    Rect::from_corners(c + along * OPENING - normal, c + half + normal),
+-                ]
+-            }
+-            (k, Anchor::Free(_) | Anchor::World(_))
+-                if (k.is_wall() && k != PieceKind::Doorway)
+-                    || (k == PieceKind::Door && !self.open) =>
+-            {
+-                let angle = self.yaw();
+-                let along = Vec2::new(angle.cos(), -angle.sin());
+-                let normal = Vec2::new(-along.y, along.x) * HALF_THICK;
+-                let half = along
+-                    * (if k == PieceKind::Door {
+-                        OPENING
+-                    } else {
+-                        CELL / 2.0
+-                    });
+-                vec![Rect::from_corners(c - half - normal, c + half + normal)]
+-            }
+-            _ => Vec::new(),
+-        }
++        parts
++            .iter()
++            .map(|&(x, half)| Solid {
++                center: self.center() + rotate_xz(Vec2::new(x, 0.0), self.yaw),
++                half: Vec2::new(half, HALF_THICK),
++                yaw: self.yaw,
++            })
++            .collect()
+     }
+ }
+ 
+-pub fn solids<'a>(structures: impl IntoIterator<Item = &'a Structure>) -> Vec<Rect> {
++pub fn solids<'a>(structures: impl IntoIterator<Item = &'a Structure>) -> Vec<Solid> {
+     // Colisões de movimento e combate são do nível térreo; paredes superiores
+     // não devem bloquear o jogador que ainda está no chão.
+     structures
+         .into_iter()
+-        .filter(|s| s.level == 0)
++        .filter(|s| s.pos.y < 1.0)
+         .flat_map(Structure::solids)
+         .collect()
+ }
+ 
+ /// Empurra um círculo para fora das caixas.
+-fn push_out(mut p: Vec2, radius: f32, rects: &[Rect]) -> Vec2 {
++fn push_out(mut p: Vec2, radius: f32, rects: &[Solid]) -> Vec2 {
+     for _ in 0..2 {
+         for r in rects {
+-            let closest = p.clamp(r.min, r.max);
+-            let delta = p - closest;
+-            if delta == Vec2::ZERO {
++            // Resolve no espaço local da caixa e volta para o mundo.
++            let local = r.local(p);
++            let closest = local.clamp(-r.half, r.half);
++            let delta = local - closest;
++            let moved = if delta == Vec2::ZERO {
+                 // Centro dentro da caixa: sai pelo lado mais próximo.
+                 let exits = [
+-                    (p.x - r.min.x, Vec2::NEG_X),
+-                    (r.max.x - p.x, Vec2::X),
+-                    (p.y - r.min.y, Vec2::NEG_Y),
+-                    (r.max.y - p.y, Vec2::Y),
++                    (local.x + r.half.x, Vec2::NEG_X),
++                    (r.half.x - local.x, Vec2::X),
++                    (local.y + r.half.y, Vec2::NEG_Y),
++                    (r.half.y - local.y, Vec2::Y),
+                 ];
+                 let (depth, dir) = exits
+                     .into_iter()
+                     .min_by(|a, b| a.0.total_cmp(&b.0))
+                     .unwrap_or((0.0, Vec2::X));
+-                p += dir * (depth + radius);
++                local + dir * (depth + radius)
+             } else if delta.length_squared() < radius * radius {
+-                p = closest + delta.normalize() * radius;
+-            }
++                closest + delta.normalize() * radius
++            } else {
++                continue;
++            };
++            p = r.center + rotate_xz(moved, r.yaw);
+         }
+     }
+     p
+ }
+ 
+ /// Move em passos curtos, deslizando nas caixas: nem a investida atravessa paredes.
+-pub fn sweep(from: Vec2, to: Vec2, radius: f32, rects: &[Rect]) -> Vec2 {
++pub fn sweep(from: Vec2, to: Vec2, radius: f32, rects: &[Solid]) -> Vec2 {
+     if rects.is_empty() {
+         return to;
+     }
+@@ -447,7 +238,7 @@ pub fn sweep(from: Vec2, to: Vec2, radius: f32, rects: &[Rect]) -> Vec2 {
+ }
+ 
+ /// Há parede entre os dois pontos?
+-pub fn blocked(from: Vec3, to: Vec3, rects: &[Rect]) -> bool {
++pub fn blocked(from: Vec3, to: Vec3, rects: &[Solid]) -> bool {
+     if rects.is_empty() {
+         return false;
+     }
+@@ -455,261 +246,160 @@ pub fn blocked(from: Vec3, to: Vec3, rects: &[Rect]) -> bool {
+     let steps = (a.distance(b) / 0.1).ceil().max(1.0) as u32;
+     (0..=steps).any(|i| {
+         let p = a.lerp(b, i as f32 / steps as f32);
+-        rects.iter().any(|r| r.contains(p))
++        rects.iter().any(|r| r.distance(p) <= 0.0)
+     })
+ }
+ 
+ pub fn floor_height(at: Vec3, structures: &[Structure]) -> f32 {
+     let on = structures.iter().any(|s| {
+-        if s.kind != PieceKind::Foundation {
+-            return false;
+-        }
+-        let local = Mat2::from_angle(-std::f32::consts::FRAC_PI_2 * f32::from(s.rot % 4))
+-            * (at.xz() - s.anchor.center());
+-        local.abs().cmple(Vec2::splat(CELL * 0.5)).all()
++        s.kind == PieceKind::Foundation
++            && rotate_xz(at.xz() - s.center(), -s.yaw)
++                .abs()
++                .cmple(Vec2::splat(CELL * 0.5))
++                .all()
+     });
+     if on { FLOOR } else { 0.0 }
+ }
+ 
+-fn foundation_at(cell: IVec2, all: &[Structure]) -> bool {
+-    let center = Anchor::Cell(cell).center();
+-    all.iter()
+-        .any(|s| s.kind == PieceKind::Foundation && s.anchor.center().distance(center) < 0.12)
+-}
+-
+-fn wall_on(edge: (IVec2, Axis), all: &[Structure], level: i32) -> bool {
+-    let center = Anchor::Edge(edge.0, edge.1).center();
+-    all.iter()
+-        .any(|s| s.kind.is_wall() && s.level == level && s.anchor.center().distance(center) < 0.12)
+-}
+-
+-fn pillar_on(corner: IVec2, all: &[Structure], level: i32) -> bool {
+-    let center = Anchor::Corner(corner).center();
+-    all.iter().any(|s| {
+-        s.kind == PieceKind::Pillar && s.level == level && s.anchor.center().distance(center) < 0.12
+-    })
+-}
+-
+-/// Células dos dois lados de uma aresta.
+-fn beside((v, axis): (IVec2, Axis)) -> [IVec2; 2] {
+-    let normal = match axis {
+-        Axis::X => IVec2::Y,
+-        Axis::Z => IVec2::X,
+-    };
+-    [v, v - normal]
+-}
+-
+-/// Célula com parede numa borda ou pilar num canto.
+-fn held(cell: IVec2, all: &[Structure], level: i32) -> bool {
+-    let edges = [
+-        (cell, Axis::X),
+-        (cell + IVec2::Y, Axis::X),
+-        (cell, Axis::Z),
+-        (cell + IVec2::X, Axis::Z),
+-    ];
+-    let corners = [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE];
+-    edges.into_iter().any(|e| wall_on(e, all, level))
+-        || corners.into_iter().any(|c| pillar_on(cell + c, all, level))
+-}
+-
+-fn roof_at(cell: IVec2, all: &[Structure]) -> Option<&Structure> {
+-    all.iter()
+-        .find(|s| s.kind.is_roof() && s.anchor == Anchor::Cell(cell))
+-}
+-
+-/// Há um teto /\ cuja ponta cai nesta aresta?
+-pub fn needs_small_gable(anchor: Anchor, all: &[Structure]) -> bool {
+-    let Anchor::Edge(v, axis) = anchor else {
+-        return false;
+-    };
+-    // Cumeeira em Z (rot par) tem pontas em arestas X, e vice-versa.
+-    let ends = if axis == Axis::X { 0 } else { 1 };
+-    beside((v, axis)).into_iter().any(|c| {
+-        roof_at(c, all).is_some_and(|s| s.kind == PieceKind::DoubleSlope && s.rot % 2 == ends)
++/// As estruturas como o motor de encaixe as vê, em ordem estável.
++fn placed(structures: &[(u64, Structure)]) -> Vec<Placed<'static>> {
++    let mut placed: Vec<Placed> = structures
++        .iter()
++        .map(|(id, s)| Placed {
++            id: *id,
++            pose: s.pose(),
++            def: catalog::def(s.kind),
++        })
++        .collect();
++    placed.sort_by_key(|p| p.id);
++    placed
++}
++
++/// A ponta de um teto /\\ cai sob este triângulo?
++fn needs_small_gable(pose: Pose, structures: &[(u64, Structure)]) -> bool {
++    structures.iter().any(|(_, roof)| {
++        roof.kind == PieceKind::DoubleSlope
++            && (roof.pos.y - pose.pos.y).abs() < 0.3
++            && snap::colinear(roof.yaw, pose.yaw)
++            && [-CELL * 0.5, CELL * 0.5].into_iter().any(|z| {
++                let end = roof.center() + rotate_xz(Vec2::new(0.0, z), roof.yaw);
++                end.distance(pose.pos.xz()) < 0.35
++            })
+     })
+ }
+ 
+-/// Regras de encaixe. `bodies` são as posições de jogador e inimigos.
+-pub fn validate(piece: &Structure, all: &[Structure], bodies: &[Vec3]) -> Result<(), &'static str> {
+-    let Structure {
+-        kind,
+-        anchor,
+-        level,
+-        ..
+-    } = *piece;
+-    if !anchor.inside_arena() {
+-        return Err("Fora da arena");
+-    }
+-    let taken = all.iter().any(|s| {
+-        if kind.is_roof() {
+-            return s.kind.is_roof() && s.anchor == anchor && s.level == level;
++/// Regras de colocação, comuns ao encaixe e ao posicionamento livre.
++/// `snapped` diz se a pose veio de um socket; `bodies` são jogador e inimigos.
++pub fn validate(
++    piece: &Structure,
++    snapped: bool,
++    structures: &[(u64, Structure)],
++    bodies: &[Vec3],
++) -> (Result<(), &'static str>, Option<Anchors>) {
++    let def = catalog::def(piece.kind);
++    let placed = placed(structures);
++    let pose = piece.pose();
++    let anchors = (def.anchors.len() >= 2).then(|| {
++        if snapped {
++            snap::count(&snap::anchor_hosts(def, pose, &placed, false))
++        } else {
++            rules::free_anchors(def, pose, &placed)
+         }
+-        if matches!(kind, PieceKind::Gable | PieceKind::DoubleGable) {
+-            return matches!(s.kind, PieceKind::Gable | PieceKind::DoubleGable)
+-                && s.anchor.edges().iter().any(|e| anchor.edges().contains(e))
+-                && s.level == level;
++    });
++    let check = (|| {
++        if !rules::inside_arena(def, pose) {
++            return Err("Fora da arena");
+         }
+-        if kind.is_wall() {
+-            return s.kind.is_wall() && s.anchor == anchor && s.level == level;
++        if pose.pos.y < -0.7 {
++            return Err("Abaixo do terreno");
+         }
+-        s.kind == kind && s.anchor == anchor && s.level == level
+-    });
+-    if taken {
+-        return Err("Espaço ocupado");
+-    }
+-    let duplicate_free_pose = matches!(anchor, Anchor::Free(_) | Anchor::World(_))
+-        && all.iter().any(|other| {
+-            if other.level != level {
+-                return false;
+-            }
+-            let same_position = other.anchor.center().distance(anchor.center()) < 0.12;
+-            if !same_position {
+-                return false;
+-            }
+-            if kind.is_wall() {
+-                other.kind.is_wall()
+-            } else if kind.is_roof() {
+-                other.kind.is_roof()
+-            } else {
+-                other.kind == kind
+-            }
+-        });
+-    if duplicate_free_pose {
+-        return Err("Espaço ocupado");
+-    }
+-    let supported = if matches!(anchor, Anchor::Free(_)) {
+-        true
+-    } else if matches!(anchor, Anchor::World(_)) {
+-        match kind {
+-            PieceKind::Foundation => true,
+-            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway if level == 0 => {
+-                all.iter().any(|host| {
+-                    if host.kind == PieceKind::Foundation {
+-                        let c = host.anchor.center();
+-                        [
+-                            Vec2::new(0.0, -CELL * 0.5),
+-                            Vec2::new(0.0, CELL * 0.5),
+-                            Vec2::new(-CELL * 0.5, 0.0),
+-                            Vec2::new(CELL * 0.5, 0.0),
+-                        ]
+-                        .into_iter()
+-                        .any(|offset| {
+-                            (c + rotate_local(offset, host.rot)).distance(anchor.center()) < 0.12
+-                        })
+-                    } else if host.kind.is_wall() && host.level == level {
+-                        let d = rotate_local(Vec2::X, host.rot) * (CELL * 0.5);
+-                        (host.anchor.center() + d).distance(anchor.center()) < 0.12
+-                            || (host.anchor.center() - d).distance(anchor.center()) < 0.12
+-                    } else {
+-                        false
+-                    }
+-                })
+-            }
+-            PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway if level > 0 => {
+-                all.iter().any(|host| {
+-                    host.kind.is_wall()
+-                        && host.level + 1 == level
+-                        && host.anchor.center().distance(anchor.center()) < 0.12
+-                })
+-            }
+-            PieceKind::Pillar if level == 0 => all.iter().any(|host| {
+-                if host.kind == PieceKind::Foundation {
+-                    let c = host.anchor.center();
+-                    [
+-                        Vec2::new(-CELL * 0.5, -CELL * 0.5),
+-                        Vec2::new(CELL * 0.5, -CELL * 0.5),
+-                        Vec2::new(-CELL * 0.5, CELL * 0.5),
+-                        Vec2::new(CELL * 0.5, CELL * 0.5),
+-                    ]
+-                    .into_iter()
+-                    .any(|offset| {
+-                        (c + rotate_local(offset, host.rot)).distance(anchor.center()) < 0.12
+-                    })
+-                } else if host.kind.is_wall() && host.level == level {
+-                    let d = rotate_local(Vec2::X, host.rot) * (CELL * 0.5);
+-                    (host.anchor.center() + d).distance(anchor.center()) < 0.12
+-                        || (host.anchor.center() - d).distance(anchor.center()) < 0.12
+-                } else {
+-                    false
+-                }
+-            }),
+-            PieceKind::Pillar if level > 0 => all.iter().any(|host| {
+-                host.kind == PieceKind::Pillar
+-                    && host.level + 1 == level
+-                    && host.anchor.center().distance(anchor.center()) < 0.12
+-            }),
+-            PieceKind::Door => all.iter().any(|host| {
+-                host.kind == PieceKind::Doorway
+-                    && host.level == level
+-                    && host.anchor.center().distance(anchor.center()) < 0.12
+-            }),
+-            _ => false,
++        let areas = if piece.kind == PieceKind::Foundation {
++            vec![Solid {
++                center: piece.center(),
++                half: Vec2::splat(CELL / 2.0),
++                yaw: piece.yaw,
++            }]
++        } else {
++            piece.solids()
++        };
++        if pose.pos.y < 1.8
++            && bodies
++                .iter()
++                .any(|b| areas.iter().any(|a| a.distance(b.xz()) < BODY_RADIUS))
++        {
++            return Err("Há alguém no caminho");
+         }
+-    } else {
+-        match (kind, anchor) {
+-            (PieceKind::Foundation, _) => true,
+-            (PieceKind::Pillar, Anchor::Corner(v)) if level == 0 => {
+-                [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE]
+-                    .into_iter()
+-                    .any(|c| foundation_at(v - c, all))
+-            }
+-            (PieceKind::Pillar, Anchor::Corner(v)) if level > 0 => pillar_on(v, all, level - 1),
+-            (PieceKind::Door, Anchor::Edge(v, a)) => all.iter().any(|s| {
+-                s.kind == PieceKind::Doorway && s.anchor == Anchor::Edge(v, a) && s.level == level
+-            }),
+-            (PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway, Anchor::Edge(v, a))
+-                if level == 0 =>
+-            {
+-                beside((v, a)).into_iter().any(|c| foundation_at(c, all))
+-            }
+-            (PieceKind::Wall | PieceKind::WindowWall | PieceKind::Doorway, Anchor::Edge(v, a))
+-                if level > 0 =>
+-            {
+-                wall_on((v, a), all, level - 1)
+-                    || pillar_on(v, all, level - 1)
+-                    || pillar_on(v + a.step(), all, level - 1)
+-            }
+-            (_, Anchor::Cell(c)) => {
+-                held(c, all, level)
+-                    || [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y]
+-                        .into_iter()
+-                        .any(|d| roof_at(c + d, all).is_some() && held(c + d, all, level))
+-            }
+-            _ => anchor.edges().into_iter().all(|e| {
+-                wall_on(e, all, level) || beside(e).into_iter().any(|c| roof_at(c, all).is_some())
+-            }),
++        if rules::overlaps(def, pose, &placed) {
++            return Err("Espaço ocupado");
+         }
+-    };
+-    if !supported {
+-        return Err(match kind {
+-            PieceKind::Door => "Precisa de um batente",
+-            PieceKind::Pillar => "Precisa de uma fundação",
+-            k if k.is_upper() => "Sem sustentação",
+-            _ => "Precisa de uma fundação",
+-        });
+-    }
+-    let areas = match (kind, anchor) {
+-        (PieceKind::Foundation, _) => vec![Rect::from_center_half_size(
+-            anchor.center(),
+-            Vec2::splat(CELL / 2.0),
+-        )],
+-        _ => piece.solids(),
+-    };
+-    let inside = |b: &Vec3| {
+-        areas
+-            .iter()
+-            .any(|r| b.xz().distance(b.xz().clamp(r.min, r.max)) < BODY_RADIUS)
+-    };
+-    if level == 0 && bodies.iter().any(inside) {
+-        return Err("Há alguém no caminho");
+-    }
+-    Ok(())
++        if piece.kind == PieceKind::Door
++            && !structures
++                .iter()
++                .any(|(_, s)| s.kind == PieceKind::Doorway && s.pos.distance(piece.pos) < 0.45)
++        {
++            return Err("Precisa de um batente");
++        }
++        if anchors.is_some_and(|a| !a.complete()) {
++            return Err("Faltam apoios alinhados");
++        }
++        if !rules::supported(def, pose, &placed) {
++            return Err("Sem sustentação");
++        }
++        Ok(())
++    })();
++    (check, anchors)
+ }
+ 
++/// O resultado completo de um posicionamento. O preview mostra e a confirmação
++/// constrói exatamente este `piece`.
+ #[derive(Clone, Copy, Debug)]
+ pub struct Preview {
+     pub piece: Structure,
+     pub check: Result<(), &'static str>,
++    /// Encaixe usado; `None` é posicionamento contínuo.
++    pub snap: Option<Candidate>,
++    pub anchors: Option<Anchors>,
++}
++
++/// `ground` é o ponto do chão sob o cursor; `turns`, quantas vezes o R foi usado.
++pub fn plan(
++    kind: PieceKind,
++    ground: Vec3,
++    turns: u8,
++    free: bool,
++    structures: &[(u64, Structure)],
++    bodies: &[Vec3],
++) -> Preview {
++    let placed = placed(structures);
++    let hit = raycast::cast(ground, structures);
++    let candidate = if free {
++        None
++    } else {
++        snap::find(catalog::def(kind), hit.point, hit.id, turns, &placed)
++    };
++    let pose = candidate.map_or_else(
++        || {
++            let mut pos = hit.point;
++            // Fundações sempre assentam no terreno.
++            if kind == PieceKind::Foundation {
++                pos.y = 0.0;
++            }
++            Pose {
++                pos,
++                yaw: snap::wrap(f32::from(turns % TURNS) * FREE_STEP),
++            }
++        },
++        |c| c.pose,
++    );
++    let mut piece = Structure::new(kind, pose.pos, pose.yaw);
++    piece.small = kind == PieceKind::Gable && needs_small_gable(pose, structures);
++    let (check, anchors) = validate(&piece, candidate.is_some(), structures, bodies);
++    Preview {
++        piece,
++        check,
++        snap: candidate,
++        anchors,
++    }
+ }
+ 
+ /// Estado do modo construtor. A hotbar de construção só guarda o tipo da peça:
+@@ -718,7 +408,8 @@ pub struct Preview {
+ pub struct BuildState {
+     pub active: bool,
+     pub selected: usize,
+-    pub rot: u8,
++    /// Quantas vezes o R foi usado (0 a 15).
++    pub turns: u8,
+     pub free_snap: bool,
+     pub bar: [Option<PieceKind>; 6],
+     pub preview: Option<Preview>,
+@@ -732,7 +423,7 @@ impl Default for BuildState {
+         Self {
+             active: false,
+             selected: 0,
+-            rot: 0,
++            turns: 0,
+             free_snap: false,
+             bar: [Foundation, Wall, WindowWall, Doorway, Door, Ceiling].map(Some),
+             preview: None,
+@@ -792,7 +483,7 @@ fn mode(
+         build.selected = slot;
+     }
+     if intent.rotate {
+-        build.rot = (build.rot + 1) % 4;
++        build.turns = (build.turns + 1) % TURNS;
+     }
+     if intent.toggle_free_build {
+         // Como no MF original: G alterna apenas a assistência automática de snap.
+@@ -805,7 +496,7 @@ fn place(
+     intent: Res<Intent>,
+     mut build: ResMut<BuildState>,
+     mut inventory: ResMut<Inventory>,
+-    structures: Query<&Structure>,
++    structures: Query<(Entity, &Structure)>,
+     player: Query<&Transform, With<Player>>,
+     bodies: Query<&Transform, (With<Health>, Without<Dead>)>,
+     mut sfx: MessageWriter<Sfx>,
+@@ -816,67 +507,20 @@ fn place(
+     else {
+         return;
+     };
+-    let all: Vec<Structure> = structures.iter().copied().collect();
++    let all: Vec<(u64, Structure)> = structures.iter().map(|(e, s)| (e.to_bits(), *s)).collect();
+     let at: Vec<Vec3> = bodies.iter().map(|t| t.translation).collect();
+-    let vertical_piece = kind.is_wall() || kind == PieceKind::Pillar;
+-    let max_level = if vertical_piece && !build.free_snap {
+-        5
+-    } else {
+-        0
+-    };
+-    let mut chosen: Option<(Structure, Result<(), &'static str>)> = None;
+-    for level in 0..=max_level {
+-        let height = if kind.is_upper() {
+-            UPPER + level as f32 * WALL_HEIGHT
+-        } else {
+-            FLOOR + level as f32 * WALL_HEIGHT
+-        };
+-        let point = aim_at_height(aim, height);
+-        let auto_snap = if !build.free_snap {
+-            find_auto_snap(kind, point, build.rot, level, &all)
+-        } else {
+-            None
+-        };
+-        let (anchor, piece_rot) = if let Some((position, rotation)) = auto_snap {
+-            (Anchor::World(position), rotation)
+-        } else if kind.is_upper() && !build.free_snap {
+-            // Telhados continuam usando os encaixes modulares de célula/aresta.
+-            (snap(kind, point), build.rot)
+-        } else {
+-            // Sem socket compatível, qualquer peça pode ser posicionada no terreno.
+-            (
+-                if build.free_snap {
+-                    Anchor::Free(point)
+-                } else {
+-                    Anchor::World(point)
+-                },
+-                build.rot,
+-            )
+-        };
+-        let mut piece = Structure::new_at_level(kind, anchor, piece_rot, level);
+-        piece.small = kind == PieceKind::Gable && needs_small_gable(anchor, &all);
+-        let check = if inventory.count(ItemKind::Piece(kind)) == 0 {
+-            Err("Sem peças no inventário")
+-        } else if anchor.inside_arena()
+-            && anchor.center().distance(player.translation.xz()) > BUILD_REACH
+-        {
+-            Err("Longe demais")
+-        } else {
+-            validate(&piece, &all, &at)
+-        };
+-        if chosen.is_none() || check.is_ok() {
+-            chosen = Some((piece, check));
+-        }
+-        if check.is_ok() {
+-            // O nível mais alto com suporte vence, permitindo empilhar paredes e pilares.
+-            continue;
+-        }
+-    }
+-    let (piece, check) = chosen.expect("ao menos um nível de construção");
+-
+-    build.preview = Some(Preview { piece, check });
+-    if intent.attack && check.is_ok() && inventory.consume(ItemKind::Piece(kind)) {
+-        commands.spawn(piece);
++    let mut preview = plan(kind, aim, build.turns, build.free_snap, &all, &at);
++    if inventory.count(ItemKind::Piece(kind)) == 0 {
++        preview.check = Err("Sem peças no inventário");
++    } else if preview.check != Err("Fora da arena")
++        && preview.piece.center().distance(player.translation.xz()) > BUILD_REACH
++    {
++        preview.check = Err("Longe demais");
++    }
++
++    build.preview = Some(preview);
++    if intent.attack && preview.check.is_ok() && inventory.consume(ItemKind::Piece(kind)) {
++        commands.spawn(preview.piece);
+         // A prévia volta no próximo quadro, já considerando a peça nova.
+         build.preview = None;
+         sfx.write(Sfx::Build);
+@@ -903,15 +547,15 @@ fn remove_structure(
+     let target = structures
+         .iter()
+         .filter_map(|(entity, piece)| {
+-            let height = if piece.kind.is_upper() {
+-                UPPER + piece.level as f32 * WALL_HEIGHT + 1.0
+-            } else if piece.kind.is_wall() || piece.kind == PieceKind::Pillar {
+-                FLOOR + piece.level as f32 * WALL_HEIGHT + WALL_HEIGHT * 0.5
+-            } else {
+-                FLOOR + piece.level as f32 * WALL_HEIGHT + 0.5
+-            };
++            let height = piece.pos.y
++                + match piece.kind {
++                    PieceKind::Foundation => 0.75,
++                    k if k.is_upper() => 1.0,
++                    k if k.is_wall() || k == PieceKind::Pillar => WALL_HEIGHT * 0.5,
++                    _ => 0.5,
++                };
+             let point = aim_at_height(aim, height);
+-            let delta = piece.anchor.center() - point;
++            let delta = piece.center() - point;
+             // A tolerância acompanha o tamanho real aproximado da peça:
+             // paredes e fundações são fáceis de apontar sem exigir o centro exato.
+             let radius = match piece.kind {
+@@ -928,7 +572,7 @@ fn remove_structure(
+                 | PieceKind::DoubleSlope => 2.2,
+             };
+             let distance = delta.length();
+-            (distance <= radius && piece.anchor.center().distance(player_at) <= BUILD_REACH)
++            (distance <= radius && piece.center().distance(player_at) <= BUILD_REACH)
+                 .then_some((entity, distance))
+         })
+         .min_by(|a, b| a.1.total_cmp(&b.1))
+@@ -958,13 +602,8 @@ fn doors(
+     let at = player.translation.xz();
+     let nearest = structures
+         .iter_mut()
+-        .filter(|s| s.kind == PieceKind::Door && s.anchor.center().distance(at) <= DOOR_REACH)
+-        .min_by(|a, b| {
+-            a.anchor
+-                .center()
+-                .distance(at)
+-                .total_cmp(&b.anchor.center().distance(at))
+-        });
++        .filter(|s| s.kind == PieceKind::Door && s.center().distance(at) <= DOOR_REACH)
++        .min_by(|a, b| a.center().distance(at).total_cmp(&b.center().distance(at)));
+     let Some(mut door) = nearest else {
+         return;
+     };
+@@ -975,7 +614,7 @@ fn doors(
+     let in_the_way = bodies.iter().any(|b| {
+         closed.solids().iter().any(|r| {
+             let p = b.translation.xz();
+-            p.distance(p.clamp(r.min, r.max)) < BODY_RADIUS
++            r.distance(p) < BODY_RADIUS
+         })
+     });
+     if door.open && in_the_way {
+diff --git a/src/building/catalog.rs b/src/building/catalog.rs
+new file mode 100644
+index 0000000..1d8c69a
+--- /dev/null
++++ b/src/building/catalog.rs
+@@ -0,0 +1,563 @@
++//! Definições de peças e sockets, portadas de `buildingCatalog.ts` do original.
++//! Coordenadas locais da peça: X ao longo da largura, Z para a profundidade, Y para cima,
++//! com a origem no centro da base. Toda regra de compatibilidade mora nestes dados.
++use std::f32::consts::{FRAC_PI_2, PI};
++
++use bevy::math::{Vec2, Vec3};
++
++use super::PieceKind::{self, *};
++use super::{CELL, FLOOR, WALL_HEIGHT};
++
++const HALF: f32 = CELL * 0.5;
++const H: f32 = WALL_HEIGHT;
++/// Subida dos telhados.
++pub const ROOF_HEIGHT: f32 = 2.0;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum SocketType {
++    FoundationSide,
++    FoundationTopCenter,
++    FoundationEdge,
++    FoundationCorner,
++    PillarTop,
++    PillarFloor,
++    PillarWall,
++    WallTop,
++    WallFloor,
++    WallSide,
++    WallCorner,
++    /// Fachada: aceita toldos largos. Nenhuma peça atual a usa.
++    WallFacade,
++    DoorSlot,
++    FloorSide,
++    FloorTop,
++    FloorEdge,
++    FloorCorner,
++    RoofSide,
++}
++
++/// Como o R age sobre uma peça encaixada no socket.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum RotationMode {
++    /// Incrementos de 90°.
++    Quarter,
++    /// Inversão de 180°.
++    Flip180,
++    /// Orientação fixa.
++    Locked,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct SocketDef {
++    pub id: &'static str,
++    pub socket_type: SocketType,
++    pub accepts: &'static [PieceKind],
++    pub pos: Vec3,
++    pub yaw: f32,
++    pub provides_support: bool,
++    pub rotation: RotationMode,
++    /// Quantos vãos o socket sustenta sozinho (1 = socket comum).
++    pub span: u8,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum SupportRole {
++    Anchor,
++    VerticalSupport,
++    SpanSupport,
++    Dependent,
++    Attachment,
++}
++
++/// Família de alinhamento das peças que ocupam vários vãos.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Layout {
++    EdgeLinear,
++    BayGrid,
++    StairEdge,
++    FacadeLinear,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct PieceDef {
++    pub kind: PieceKind,
++    /// Largura, altura e profundidade.
++    pub size: Vec3,
++    pub role: SupportRole,
++    pub on_terrain: bool,
++    /// Apoios locais (x, z). Peças de um vão têm só a origem.
++    pub anchors: &'static [Vec2],
++    pub layout: Option<Layout>,
++    pub sockets: &'static [SocketDef],
++}
++
++const fn s(
++    id: &'static str,
++    socket_type: SocketType,
++    accepts: &'static [PieceKind],
++    [x, y, z]: [f32; 3],
++    yaw: f32,
++    rotation: RotationMode,
++) -> SocketDef {
++    SocketDef {
++        id,
++        socket_type,
++        accepts,
++        pos: Vec3::new(x, y, z),
++        yaw,
++        provides_support: true,
++        rotation,
++        span: 1,
++    }
++}
++
++use RotationMode::{Flip180, Quarter};
++use SocketType as T;
++
++const WALLS: &[PieceKind] = &[Wall, WindowWall, Doorway];
++/// Sobre paredes e pisos também vão os triângulos.
++const WALLS_GABLES: &[PieceKind] = &[Wall, WindowWall, Doorway, Gable, DoubleGable];
++/// Pisos (o "teto reto") e telhados.
++const DECKS: &[PieceKind] = &[Ceiling, Slope, DoubleSlope];
++const ROOFS: &[PieceKind] = &[Slope, DoubleSlope];
++
++const FOUNDATION: &[SocketDef] = &[
++    s(
++        "side_n",
++        T::FoundationSide,
++        &[Foundation],
++        [0.0, 0.0, -CELL],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "side_s",
++        T::FoundationSide,
++        &[Foundation],
++        [0.0, 0.0, CELL],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "side_e",
++        T::FoundationSide,
++        &[Foundation],
++        [CELL, 0.0, 0.0],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "side_w",
++        T::FoundationSide,
++        &[Foundation],
++        [-CELL, 0.0, 0.0],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "deck_n",
++        T::FoundationSide,
++        &[Ceiling],
++        [0.0, 0.0, -CELL],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "deck_s",
++        T::FoundationSide,
++        &[Ceiling],
++        [0.0, 0.0, CELL],
++        PI,
++        Quarter,
++    ),
++    s(
++        "deck_e",
++        T::FoundationSide,
++        &[Ceiling],
++        [CELL, 0.0, 0.0],
++        -FRAC_PI_2,
++        Quarter,
++    ),
++    s(
++        "deck_w",
++        T::FoundationSide,
++        &[Ceiling],
++        [-CELL, 0.0, 0.0],
++        FRAC_PI_2,
++        Quarter,
++    ),
++    s(
++        "top_center",
++        T::FoundationTopCenter,
++        &[Pillar],
++        [0.0, FLOOR, 0.0],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "edge_n",
++        T::FoundationEdge,
++        WALLS,
++        [0.0, FLOOR, -HALF],
++        0.0,
++        Flip180,
++    ),
++    s(
++        "edge_s",
++        T::FoundationEdge,
++        WALLS,
++        [0.0, FLOOR, HALF],
++        PI,
++        Flip180,
++    ),
++    s(
++        "edge_e",
++        T::FoundationEdge,
++        WALLS,
++        [HALF, FLOOR, 0.0],
++        -FRAC_PI_2,
++        Flip180,
++    ),
++    s(
++        "edge_w",
++        T::FoundationEdge,
++        WALLS,
++        [-HALF, FLOOR, 0.0],
++        FRAC_PI_2,
++        Flip180,
++    ),
++    s(
++        "corner_nw",
++        T::FoundationCorner,
++        &[Pillar],
++        [-HALF, FLOOR, -HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "corner_ne",
++        T::FoundationCorner,
++        &[Pillar],
++        [HALF, FLOOR, -HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "corner_sw",
++        T::FoundationCorner,
++        &[Pillar],
++        [-HALF, FLOOR, HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "corner_se",
++        T::FoundationCorner,
++        &[Pillar],
++        [HALF, FLOOR, HALF],
++        0.0,
++        Quarter,
++    ),
++];
++
++const PILLAR: &[SocketDef] = &[
++    s("top", T::PillarTop, &[Pillar], [0.0, H, 0.0], 0.0, Quarter),
++    s(
++        "floor_nw",
++        T::PillarFloor,
++        DECKS,
++        [-HALF, H, -HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "floor_ne",
++        T::PillarFloor,
++        DECKS,
++        [HALF, H, -HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "floor_sw",
++        T::PillarFloor,
++        DECKS,
++        [-HALF, H, HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "floor_se",
++        T::PillarFloor,
++        DECKS,
++        [HALF, H, HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "wall_e",
++        T::PillarWall,
++        WALLS,
++        [HALF, 0.0, 0.0],
++        0.0,
++        Flip180,
++    ),
++    s(
++        "wall_w",
++        T::PillarWall,
++        WALLS,
++        [-HALF, 0.0, 0.0],
++        0.0,
++        Flip180,
++    ),
++    s(
++        "wall_n",
++        T::PillarWall,
++        WALLS,
++        [0.0, 0.0, -HALF],
++        FRAC_PI_2,
++        Flip180,
++    ),
++    s(
++        "wall_s",
++        T::PillarWall,
++        WALLS,
++        [0.0, 0.0, HALF],
++        FRAC_PI_2,
++        Flip180,
++    ),
++];
++
++macro_rules! wall_sockets {
++    ($($extra:expr),*) => {
++        &[
++            s("top_wall", T::WallTop, WALLS_GABLES, [0.0, H, 0.0], 0.0, Flip180),
++            s("top_floor_in", T::WallFloor, DECKS, [0.0, H, HALF], 0.0, Quarter),
++            s("top_floor_out", T::WallFloor, DECKS, [0.0, H, -HALF], PI, Quarter),
++            s("side_left", T::WallSide, WALLS, [-CELL, 0.0, 0.0], 0.0, Flip180),
++            s("side_right", T::WallSide, WALLS, [CELL, 0.0, 0.0], 0.0, Flip180),
++            s("corner_left", T::WallCorner, &[Pillar], [-HALF, 0.0, 0.0], 0.0, Quarter),
++            s("corner_right", T::WallCorner, &[Pillar], [HALF, 0.0, 0.0], 0.0, Quarter),
++            $($extra),*
++        ]
++    };
++}
++const WALL: &[SocketDef] = wall_sockets!();
++const DOORWAY: &[SocketDef] = wall_sockets!(s(
++    "door_slot",
++    T::DoorSlot,
++    &[Door],
++    [0.0, 0.0, 0.0],
++    0.0,
++    Flip180
++));
++
++const CEILING: &[SocketDef] = &[
++    s(
++        "side_n",
++        T::FloorSide,
++        &[Ceiling],
++        [0.0, 0.0, -CELL],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "side_s",
++        T::FloorSide,
++        &[Ceiling],
++        [0.0, 0.0, CELL],
++        PI,
++        Quarter,
++    ),
++    s(
++        "side_e",
++        T::FloorSide,
++        &[Ceiling],
++        [CELL, 0.0, 0.0],
++        -FRAC_PI_2,
++        Quarter,
++    ),
++    s(
++        "side_w",
++        T::FloorSide,
++        &[Ceiling],
++        [-CELL, 0.0, 0.0],
++        FRAC_PI_2,
++        Quarter,
++    ),
++    s(
++        "top_center",
++        T::FloorTop,
++        ROOFS,
++        [0.0, FLOOR, 0.0],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "edge_n",
++        T::FloorEdge,
++        WALLS_GABLES,
++        [0.0, FLOOR, -HALF],
++        0.0,
++        Flip180,
++    ),
++    s(
++        "edge_s",
++        T::FloorEdge,
++        WALLS_GABLES,
++        [0.0, FLOOR, HALF],
++        PI,
++        Flip180,
++    ),
++    s(
++        "edge_e",
++        T::FloorEdge,
++        WALLS_GABLES,
++        [HALF, FLOOR, 0.0],
++        -FRAC_PI_2,
++        Flip180,
++    ),
++    s(
++        "edge_w",
++        T::FloorEdge,
++        WALLS_GABLES,
++        [-HALF, FLOOR, 0.0],
++        FRAC_PI_2,
++        Flip180,
++    ),
++    s(
++        "corner_nw",
++        T::FloorCorner,
++        &[Pillar],
++        [-HALF, FLOOR, -HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "corner_ne",
++        T::FloorCorner,
++        &[Pillar],
++        [HALF, FLOOR, -HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "corner_sw",
++        T::FloorCorner,
++        &[Pillar],
++        [-HALF, FLOOR, HALF],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "corner_se",
++        T::FloorCorner,
++        &[Pillar],
++        [HALF, FLOOR, HALF],
++        0.0,
++        Quarter,
++    ),
++];
++
++/// Água única (`roof` no original): o lado alto é -Z.
++const SLOPE: &[SocketDef] = &[
++    s(
++        "side_left",
++        T::RoofSide,
++        &[Slope],
++        [-CELL, 0.0, 0.0],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "side_right",
++        T::RoofSide,
++        &[Slope],
++        [CELL, 0.0, 0.0],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "ridge_pair",
++        T::RoofSide,
++        &[Slope],
++        [0.0, 0.0, -CELL],
++        PI,
++        Quarter,
++    ),
++];
++
++/// Duas águas (`roof_gable`): a cumeeira corre em Z.
++const DOUBLE_SLOPE: &[SocketDef] = &[
++    s(
++        "side_n",
++        T::RoofSide,
++        &[DoubleSlope],
++        [0.0, 0.0, -CELL],
++        0.0,
++        Quarter,
++    ),
++    s(
++        "side_s",
++        T::RoofSide,
++        &[DoubleSlope],
++        [0.0, 0.0, CELL],
++        0.0,
++        Quarter,
++    ),
++];
++
++const ONE_BAY: &[Vec2] = &[Vec2::ZERO];
++
++const fn piece(
++    kind: PieceKind,
++    [w, h, d]: [f32; 3],
++    role: SupportRole,
++    on_terrain: bool,
++    sockets: &'static [SocketDef],
++) -> PieceDef {
++    PieceDef {
++        kind,
++        size: Vec3::new(w, h, d),
++        role,
++        on_terrain,
++        anchors: ONE_BAY,
++        layout: None,
++        sockets,
++    }
++}
++
++use SupportRole as R;
++
++/// Mesma ordem de `PieceKind::ALL`.
++static PIECES: [PieceDef; 11] = [
++    piece(Foundation, [CELL, FLOOR, CELL], R::Anchor, true, FOUNDATION),
++    piece(Pillar, [0.5, H, 0.5], R::VerticalSupport, true, PILLAR),
++    piece(Wall, [CELL, H, 0.5], R::SpanSupport, true, WALL),
++    piece(WindowWall, [CELL, H, 0.5], R::SpanSupport, true, WALL),
++    piece(Doorway, [CELL, H, 0.5], R::SpanSupport, true, DOORWAY),
++    piece(Door, [1.5, 2.5, 0.25], R::Attachment, false, &[]),
++    piece(Ceiling, [CELL, FLOOR, CELL], R::Dependent, false, CEILING),
++    piece(Slope, [CELL, ROOF_HEIGHT, CELL], R::Dependent, false, SLOPE),
++    piece(
++        DoubleSlope,
++        [CELL, ROOF_HEIGHT, CELL],
++        R::Dependent,
++        false,
++        DOUBLE_SLOPE,
++    ),
++    piece(Gable, [CELL, ROOF_HEIGHT, 0.5], R::Dependent, false, &[]),
++    piece(
++        DoubleGable,
++        [CELL, ROOF_HEIGHT, 0.5],
++        R::Dependent,
++        false,
++        &[],
++    ),
++];
++
++pub fn def(kind: PieceKind) -> &'static PieceDef {
++    let def = &PIECES[kind as usize];
++    debug_assert_eq!(def.kind, kind);
++    def
++}
+diff --git a/src/building/raycast.rs b/src/building/raycast.rs
+new file mode 100644
+index 0000000..eded85e
+--- /dev/null
++++ b/src/building/raycast.rs
+@@ -0,0 +1,96 @@
++//! Raio do cursor contra o volume real das peças (`buildingRaycast.ts`).
++use bevy::math::{Vec2, Vec3};
++
++use super::catalog::ROOF_HEIGHT;
++use super::snap::Pose;
++use super::{CELL, FLOOR, PieceKind, Structure, WALL_HEIGHT, rotate_xz};
++
++/// Direção de visão da câmera isométrica ortográfica (ver `camera.rs`).
++const VIEW: Vec3 = Vec3::splat(-0.577_350_26);
++
++#[derive(Clone, Copy, Debug)]
++pub struct Hit {
++    pub point: Vec3,
++    pub id: Option<u64>,
++}
++
++/// Caixas locais `(mínimo, máximo)` que o cursor enxerga.
++fn boxes(kind: PieceKind) -> Vec<(Vec3, Vec3)> {
++    let b = |x0, y0, z0, x1, y1, z1| (Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1));
++    let h = CELL * 0.5;
++    let w = WALL_HEIGHT;
++    let strips = |along_x: bool, height: fn(f32) -> f32| {
++        (0..6)
++            .map(|i| {
++                let from = -h + i as f32 * CELL / 6.0;
++                let to = from + CELL / 6.0;
++                let top = height((from + to) * 0.5 / CELL + 0.5) * ROOF_HEIGHT + 0.5;
++                if along_x {
++                    b(from, 0.0, -h, to, top, h)
++                } else {
++                    b(-h, 0.0, from, h, top, to)
++                }
++            })
++            .collect()
++    };
++    match kind {
++        PieceKind::Foundation | PieceKind::Ceiling => vec![b(-h, 0.0, -h, h, FLOOR, h)],
++        PieceKind::Pillar => vec![b(-0.25, 0.0, -0.25, 0.25, w, 0.25)],
++        PieceKind::Wall | PieceKind::WindowWall => vec![b(-h, 0.0, -0.25, h, w, 0.25)],
++        PieceKind::Doorway => vec![
++            b(-h, 0.0, -0.25, -0.75, w, 0.25),
++            b(0.75, 0.0, -0.25, h, w, 0.25),
++            b(-0.75, 2.5, -0.25, 0.75, w, 0.25),
++        ],
++        PieceKind::Door => vec![b(-0.75, 0.0, -0.125, 0.75, 2.5, 0.125)],
++        PieceKind::Slope => strips(false, |t| 1.0 - t),
++        PieceKind::DoubleSlope => strips(true, |t| 1.0 - (2.0 * t - 1.0).abs()),
++        PieceKind::Gable => strips(true, |t| t)
++            .into_iter()
++            .map(|(a, c)| (a.with_z(-0.25), c.with_z(0.25)))
++            .collect(),
++        PieceKind::DoubleGable => strips(true, |t| 1.0 - (2.0 * t - 1.0).abs())
++            .into_iter()
++            .map(|(a, c)| (a.with_z(-0.25), c.with_z(0.25)))
++            .collect(),
++    }
++}
++
++fn enter(origin: Vec3, dir: Vec3, (min, max): (Vec3, Vec3)) -> Option<f32> {
++    let (a, b) = ((min - origin) / dir, (max - origin) / dir);
++    let near = a.min(b).max_element();
++    let far = a.max(b).min_element();
++    (near <= far && far >= 0.0).then_some(near)
++}
++
++/// `ground` é o ponto do chão (y = 0) sob o cursor.
++pub fn cast(ground: Vec3, structures: &[(u64, Structure)]) -> Hit {
++    let origin = ground - VIEW * 70.0;
++    let mut best: Option<(f32, u64)> = None;
++    for (id, s) in structures {
++        let pose: Pose = s.pose();
++        let local = |v: Vec3| {
++            let xz = rotate_xz(Vec2::new(v.x, v.z), -pose.yaw);
++            Vec3::new(xz.x, v.y, xz.y)
++        };
++        let (o, d) = (local(origin - pose.pos), local(VIEW));
++        for b in boxes(s.kind) {
++            if let Some(t) = enter(o, d, b)
++                // Faces coincidentes: vence o menor id, seja qual for a ordem da consulta.
++                && best.is_none_or(|(n, other)| t < n - 1e-4 || (t <= n + 1e-4 && *id < other))
++            {
++                best = Some((t, *id));
++            }
++        }
++    }
++    match best {
++        Some((t, id)) => Hit {
++            point: origin + VIEW * t,
++            id: Some(id),
++        },
++        None => Hit {
++            point: ground,
++            id: None,
++        },
++    }
++}
+diff --git a/src/building/rules.rs b/src/building/rules.rs
+new file mode 100644
+index 0000000..8c1bfcb
+--- /dev/null
++++ b/src/building/rules.rs
+@@ -0,0 +1,272 @@
++//! Colisão, duplicação e suporte, portados de `buildingValidation.ts` e
++//! `structuralIntegrity.ts`.
++use bevy::math::{Vec2, Vec3, Vec3Swizzles};
++
++use super::catalog::*;
++use super::snap::{Anchors, Placed, Pose, anchor_hosts, count};
++use super::{PieceKind, rotate_xz};
++
++/// Metade do lado da arena.
++pub const ARENA: f32 = 12.0;
++/// Folga descontada de cada lado ao testar sobreposição.
++const SHRINK: f32 = 0.22;
++
++/// Peças da mesma família não podem dividir o mesmo lugar.
++fn family(kind: PieceKind) -> u8 {
++    use PieceKind::*;
++    match kind {
++        Foundation => 0,
++        Pillar => 1,
++        Wall | WindowWall | Doorway => 2,
++        Door => 3,
++        Ceiling => 4,
++        Slope | DoubleSlope => 5,
++        Gable | DoubleGable => 6,
++    }
++}
++
++fn world_anchors(def: &PieceDef, pose: Pose) -> impl Iterator<Item = Vec3> + '_ {
++    def.anchors
++        .iter()
++        .map(move |a| pose.point(Vec3::new(a.x, 0.0, a.y)))
++}
++
++pub fn duplicate(def: &PieceDef, pose: Pose, placed: &[Placed]) -> bool {
++    placed
++        .iter()
++        .filter(|p| family(p.def.kind) == family(def.kind))
++        .any(|p| {
++            world_anchors(def, pose).any(|a| {
++                world_anchors(p.def, p.pose)
++                    .any(|b| a.xz().distance(b.xz()) < 0.35 && (a.y - b.y).abs() < 0.35)
++            })
++        })
++}
++
++pub fn half_extents(def: &PieceDef) -> Vec2 {
++    (Vec2::new(def.size.x, def.size.z) * 0.5 - SHRINK).max(Vec2::splat(0.1))
++}
++
++/// Teste de eixos separadores entre duas caixas giradas no plano XZ.
++fn boxes_overlap(a: Vec2, ha: Vec2, ya: f32, b: Vec2, hb: Vec2, yb: f32) -> bool {
++    let axes = |yaw| [rotate_xz(Vec2::X, yaw), rotate_xz(Vec2::Y, yaw)];
++    let (ax, bx) = (axes(ya), axes(yb));
++    ax.into_iter().chain(bx).all(|axis| {
++        let reach = |half: Vec2, own: [Vec2; 2]| {
++            half.x * own[0].dot(axis).abs() + half.y * own[1].dot(axis).abs()
++        };
++        (b - a).dot(axis).abs() < reach(ha, ax) + reach(hb, bx) - 1e-4
++    })
++}
++
++pub fn overlaps(def: &PieceDef, pose: Pose, placed: &[Placed]) -> bool {
++    let (low, high) = (pose.pos.y + 0.12, pose.pos.y + def.size.y - 0.12);
++    placed.iter().any(|p| {
++        // A porta mora dentro do batente.
++        let pair = (def.kind, p.def.kind);
++        if matches!(
++            pair,
++            (PieceKind::Door, PieceKind::Doorway) | (PieceKind::Doorway, PieceKind::Door)
++        ) {
++            return false;
++        }
++        if high <= p.pose.pos.y + 0.12 || low >= p.pose.pos.y + p.def.size.y - 0.12 {
++            return false;
++        }
++        let (a, b) = (pose.pos.xz(), p.pose.pos.xz());
++        a.distance(b) < 0.32 && (pose.pos.y - p.pose.pos.y).abs() < 0.32
++            || boxes_overlap(
++                a,
++                half_extents(def),
++                pose.yaw,
++                b,
++                half_extents(p.def),
++                p.pose.yaw,
++            )
++    })
++}
++
++pub fn inside_arena(def: &PieceDef, pose: Pose) -> bool {
++    let half = half_extents(def);
++    world_anchors(def, pose).all(|a| {
++        [
++            Vec2::new(1.0, 1.0),
++            Vec2::new(1.0, -1.0),
++            Vec2::new(-1.0, 1.0),
++            Vec2::new(-1.0, -1.0),
++        ]
++        .into_iter()
++        .all(|corner| {
++            (a.xz() + rotate_xz(half * corner, pose.yaw))
++                .abs()
++                .cmple(Vec2::splat(ARENA))
++                .all()
++        })
++    })
++}
++
++/// Apoiada direto no terreno (plano, em y = 0).
++fn grounded(def: &PieceDef, pose: Pose) -> bool {
++    def.on_terrain && pose.pos.y.abs() <= 0.32
++}
++
++fn socket_lands(from: &Placed, to: &Placed) -> bool {
++    from.def
++        .sockets
++        .iter()
++        .filter(|s| s.provides_support && s.accepts.contains(&to.def.kind))
++        .any(|s| {
++            let at = from.socket(s).pos;
++            let near = |p: Vec3| at.xz().distance(p.xz()) <= 0.35 && (at.y - p.y).abs() <= 0.28;
++            usize::from(s.span) >= to.def.anchors.len() && near(to.pose.pos)
++                || world_anchors(to.def, to.pose).any(near)
++        })
++}
++
++/// Contato de repouso: a base de uma peça sobre o topo de outra.
++fn rests_on(upper: &Placed, lower: &Placed) -> bool {
++    use PieceKind::*;
++    if upper.def.kind == Foundation
++        || !matches!(
++            lower.def.kind,
++            Foundation | Ceiling | Pillar | Wall | WindowWall | Doorway
++        )
++        || (upper.pose.pos.y - lower.pose.pos.y - lower.def.size.y).abs() > 0.26
++    {
++        return false;
++    }
++    let delta = upper.pose.pos - lower.pose.pos;
++    let local = rotate_xz(delta.xz(), -lower.pose.yaw).abs();
++    let extra = |span: f32| if span > 3.5 { span * 0.45 } else { 0.0 };
++    local.x <= lower.def.size.x * 0.52 + 0.15 + extra(upper.def.size.x)
++        && local.y <= (lower.def.size.z * 0.52 + 0.15).max(1.65) + extra(upper.def.size.z)
++}
++
++fn connected(a: &Placed, b: &Placed) -> bool {
++    let (lower, upper) = if a.pose.pos.y <= b.pose.pos.y {
++        (a, b)
++    } else {
++        (b, a)
++    };
++    socket_lands(a, b) || socket_lands(b, a) || rests_on(upper, lower)
++}
++
++/// Estabilidade que `from` transmite a `to`; o suporte não desce, exceto até fundações.
++fn transmitted(from: &Placed, to: &Placed, stability: f32) -> f32 {
++    use PieceKind::Foundation;
++    if to.pose.pos.y < from.pose.pos.y - 0.35 && to.def.kind != Foundation {
++        return 0.0;
++    }
++    let penalty = match to.def.role {
++        _ if from.def.kind == Foundation && to.def.kind == Foundation => 0.18,
++        SupportRole::VerticalSupport | SupportRole::SpanSupport => {
++            if (to.pose.pos.y - from.pose.pos.y).abs() > 0.15 {
++                0.16
++            } else {
++                0.28
++            }
++        }
++        SupportRole::Attachment => 0.05,
++        _ if matches!(
++            from.def.role,
++            SupportRole::Anchor | SupportRole::VerticalSupport | SupportRole::SpanSupport
++        ) =>
++        {
++            0.18
++        }
++        _ => 0.36,
++    };
++    stability - penalty
++}
++
++/// Estabilidade (0 a 1) de cada estrutura, propagada a partir do terreno.
++pub fn stabilities(placed: &[Placed]) -> Vec<f32> {
++    let mut stability: Vec<f32> = placed
++        .iter()
++        .map(|p| if grounded(p.def, p.pose) { 1.0 } else { 0.0 })
++        .collect();
++    loop {
++        let mut changed = false;
++        for i in 0..placed.len() {
++            if stability[i] <= 0.05 {
++                continue;
++            }
++            for j in 0..placed.len() {
++                if i == j {
++                    continue;
++                }
++                let next = transmitted(&placed[i], &placed[j], stability[i]);
++                if next > stability[j] + 1e-4 && next > 0.05 && connected(&placed[i], &placed[j]) {
++                    stability[j] = next;
++                    changed = true;
++                }
++            }
++        }
++        if !changed {
++            return stability;
++        }
++    }
++}
++
++/// Uma peça nova em `pose` teria sustentação?
++pub fn supported(def: &PieceDef, pose: Pose, placed: &[Placed]) -> bool {
++    if grounded(def, pose) {
++        return true;
++    }
++    let new = Placed {
++        id: u64::MAX,
++        pose,
++        def,
++    };
++    placed
++        .iter()
++        .zip(stabilities(placed))
++        .any(|(p, s)| s > 0.05 && transmitted(p, &new, s) > 0.05 && connected(p, &new))
++}
++
++/// Apoios de uma peça larga fora do snap (`evaluateMultiAnchorFreeSupport`):
++/// sockets exatos, superfícies em todos os vãos ou terreno em todos os vãos.
++pub fn free_anchors(def: &PieceDef, pose: Pose, placed: &[Placed]) -> Anchors {
++    use PieceKind::*;
++    let hosts = anchor_hosts(def, pose, placed, true);
++    if count(&hosts).complete() {
++        return count(&hosts);
++    }
++    let stability = stabilities(placed);
++    let mut used: Vec<u64> = hosts.iter().flatten().map(|h| h.0).collect();
++    let mut matched = 0;
++    for (anchor, socket) in world_anchors(def, pose).zip(&hosts) {
++        if socket.is_some() {
++            matched += 1;
++            continue;
++        }
++        if def.layout == Some(Layout::FacadeLinear) {
++            continue;
++        }
++        let resting = placed.iter().zip(&stability).find(|(p, s)| {
++            let top = p.pose.pos.y + p.def.size.y;
++            let local = rotate_xz(anchor.xz() - p.pose.pos.xz(), -p.pose.yaw).abs();
++            **s > 0.05
++                && matches!(
++                    p.def.kind,
++                    Foundation | Ceiling | Pillar | Wall | WindowWall | Doorway
++                )
++                && used.iter().filter(|id| **id == p.id).count() < p.def.anchors.len()
++                && (anchor.y - top).abs() <= 0.28
++                && local.x <= p.def.size.x * 0.5 + 0.12
++                && local.y <= (p.def.size.z * 0.5 + 0.18).max(0.35)
++        });
++        if let Some((p, _)) = resting {
++            used.push(p.id);
++            matched += 1;
++        }
++    }
++    let required = def.anchors.len();
++    // Terreno só vale se nenhum vão estiver apoiado em estrutura: nada de balanço parcial.
++    if matched == 0 && def.on_terrain {
++        matched = world_anchors(def, pose)
++            .filter(|a| a.y.abs() <= 0.32)
++            .count();
++    }
++    Anchors { matched, required }
++}
+diff --git a/src/building/snap.rs b/src/building/snap.rs
+new file mode 100644
+index 0000000..ba5ea4a
+--- /dev/null
++++ b/src/building/snap.rs
+@@ -0,0 +1,319 @@
++//! Busca de encaixes, portada de `buildingSnap.ts` e `multiAnchorSnap.ts`.
++use std::f32::consts::{FRAC_PI_2, PI, TAU};
++
++use bevy::math::{Vec2, Vec3};
++
++use super::catalog::*;
++use super::{PieceKind, rotate_xz, rules};
++
++/// Alcance magnético de um socket a partir do ponto mirado (`BUILDING_SNAP_RADIUS`).
++pub const SNAP_RADIUS: f32 = 2.15;
++/// A distância vertical pesa um pouco menos na pontuação.
++const VERTICAL_WEIGHT: f32 = 0.85;
++/// Prioridade da estrutura sob o cursor.
++const HIT_BIAS: f32 = -0.35;
++/// Tolerâncias para um apoio coincidir com um socket.
++const ANCHOR_XZ: f32 = 0.34;
++const ANCHOR_Y: f32 = 0.28;
++/// Empate: mantém o primeiro candidato na ordem estável das estruturas.
++const TIE: f32 = 1e-4;
++
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub struct Pose {
++    /// Centro da base.
++    pub pos: Vec3,
++    pub yaw: f32,
++}
++
++impl Pose {
++    pub fn point(self, local: Vec3) -> Vec3 {
++        let xz = rotate_xz(Vec2::new(local.x, local.z), self.yaw);
++        self.pos + Vec3::new(xz.x, local.y, xz.y)
++    }
++}
++
++/// Uma estrutura existente vista pelo motor de encaixe.
++#[derive(Clone, Copy, Debug)]
++pub struct Placed<'a> {
++    pub id: u64,
++    pub pose: Pose,
++    pub def: &'a PieceDef,
++}
++
++impl Placed<'_> {
++    /// Posição e rotação do socket no mundo.
++    pub fn socket(&self, socket: &SocketDef) -> Pose {
++        Pose {
++            pos: self.pose.point(socket.pos),
++            yaw: wrap(self.pose.yaw + socket.yaw),
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct Anchors {
++    pub matched: usize,
++    pub required: usize,
++}
++
++impl Anchors {
++    pub fn complete(self) -> bool {
++        self.matched == self.required
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct Candidate {
++    pub host: u64,
++    pub host_kind: PieceKind,
++    pub socket: &'static str,
++    pub pose: Pose,
++    /// Só para peças com vários apoios.
++    pub anchors: Option<Anchors>,
++}
++
++pub fn wrap(angle: f32) -> f32 {
++    let a = (angle + PI).rem_euclid(TAU) - PI;
++    if a <= -PI + 1e-5 { PI } else { a }
++}
++
++/// Mesma direção ou oposta.
++pub fn colinear(a: f32, b: f32) -> bool {
++    let d = (b - a).rem_euclid(PI);
++    d.min(PI - d) <= 10f32.to_radians()
++}
++
++fn same_direction(a: f32, b: f32) -> bool {
++    wrap(b - a).abs() <= 10f32.to_radians()
++}
++
++fn rotation_offset(mode: RotationMode, turns: u8) -> f32 {
++    match mode {
++        RotationMode::Quarter => f32::from(turns % 4) * FRAC_PI_2,
++        RotationMode::Flip180 => f32::from(turns % 2) * PI,
++        RotationMode::Locked => 0.0,
++    }
++}
++
++fn distance(a: Vec3, b: Vec3) -> f32 {
++    let d = a - b;
++    Vec3::new(d.x, d.y * VERTICAL_WEIGHT, d.z).length()
++}
++
++fn is_multi(def: &PieceDef) -> bool {
++    def.anchors.len() >= 2
++}
++
++/// Há um piso assentado nesta altura, junto ao ponto? Então a parede de cima
++/// deve ir na borda dele, e não direto no topo da parede de baixo.
++fn floor_at_top(at: Vec3, placed: &[Placed]) -> bool {
++    placed.iter().any(|p| {
++        p.def.kind == PieceKind::Ceiling
++            && (p.pose.pos.y - at.y).abs() <= 0.16
++            && p.pose.pos.distance(Vec3::new(at.x, p.pose.pos.y, at.z)) <= 1.72
++    })
++}
++
++fn orientation_fits(layout: Option<Layout>, yaw: f32, socket: &SocketDef, socket_yaw: f32) -> bool {
++    match layout {
++        None => true,
++        Some(Layout::EdgeLinear) => colinear(yaw, socket_yaw),
++        Some(Layout::FacadeLinear) => same_direction(yaw, socket_yaw),
++        // Só o socket próprio de cada família restringe a orientação.
++        Some(Layout::StairEdge) => {
++            socket.socket_type != SocketType::FoundationEdge || colinear(yaw, socket_yaw)
++        }
++        Some(Layout::BayGrid) => {
++            socket.socket_type != SocketType::RoofSide || colinear(yaw, socket_yaw)
++        }
++    }
++}
++
++/// Um único socket sustenta a peça inteira?
++fn full_span(def: &PieceDef, socket: &SocketDef, yaw: f32, socket_yaw: f32) -> bool {
++    is_multi(def)
++        && usize::from(socket.span) >= def.anchors.len()
++        && orientation_fits(def.layout, yaw, socket, socket_yaw)
++}
++
++/// Quantos apoios de uma peça em `pose` caem em sockets compatíveis e distintos.
++/// Devolve também quem sustenta cada apoio.
++pub fn anchor_hosts(
++    def: &PieceDef,
++    pose: Pose,
++    placed: &[Placed],
++    ignore_floor: bool,
++) -> Vec<Option<(u64, &'static str)>> {
++    let anchors: Vec<Vec3> = def
++        .anchors
++        .iter()
++        .map(|a| pose.point(Vec3::new(a.x, 0.0, a.y)))
++        .collect();
++    let supporting = |p: &'_ SocketDef| p.provides_support && p.accepts.contains(&def.kind);
++
++    for host in placed {
++        for socket in host.def.sockets.iter().filter(|s| supporting(s)) {
++            let at = host.socket(socket);
++            if full_span(def, socket, pose.yaw, at.yaw)
++                && at.pos.xz_distance(pose.pos) <= ANCHOR_XZ
++                && (at.pos.y - pose.pos.y).abs() <= ANCHOR_Y
++            {
++                return vec![Some((host.id, socket.id)); anchors.len()];
++            }
++        }
++    }
++
++    let mut found: Vec<Option<(u64, &'static str)>> = Vec::with_capacity(anchors.len());
++    for anchor in anchors {
++        let mut best: Option<(f32, u64, &'static str)> = None;
++        for host in placed {
++            for socket in host.def.sockets.iter().filter(|s| supporting(s)) {
++                if found.contains(&Some((host.id, socket.id))) {
++                    continue;
++                }
++                let at = host.socket(socket);
++                if !ignore_floor
++                    && socket.socket_type == SocketType::WallTop
++                    && def.layout == Some(Layout::EdgeLinear)
++                    && floor_at_top(at.pos, placed)
++                {
++                    continue;
++                }
++                if !orientation_fits(def.layout, pose.yaw, socket, at.yaw) {
++                    continue;
++                }
++                let (dxz, dy) = (at.pos.xz_distance(anchor), (at.pos.y - anchor.y).abs());
++                if dxz > ANCHOR_XZ || dy > ANCHOR_Y {
++                    continue;
++                }
++                let error = dxz + dy * 0.5;
++                if best.is_none_or(|(e, ..)| error < e - TIE) {
++                    best = Some((error, host.id, socket.id));
++                }
++            }
++        }
++        found.push(best.map(|(_, host, socket)| (host, socket)));
++    }
++    found
++}
++
++pub fn count(hosts: &[Option<(u64, &'static str)>]) -> Anchors {
++    Anchors {
++        matched: hosts.iter().flatten().count(),
++        required: hosts.len(),
++    }
++}
++
++/// Equivalente a `findBestSnapCandidate`: melhor encaixe perto de `point`.
++/// `placed` precisa vir em ordem estável.
++pub fn find(
++    def: &PieceDef,
++    point: Vec3,
++    hit: Option<u64>,
++    turns: u8,
++    placed: &[Placed],
++) -> Option<Candidate> {
++    let mut best: Option<(f32, Candidate)> = None;
++    let mut offer = |score: f32, candidate: Candidate| {
++        if best.is_none_or(|(s, _)| score < s - TIE) {
++            best = Some((score, candidate));
++        }
++    };
++    for host in placed {
++        for socket in host.def.sockets {
++            if !socket.accepts.contains(&def.kind) {
++                continue;
++            }
++            let at = host.socket(socket);
++            let at_wall_top = socket.socket_type == SocketType::WallTop
++                && (def.kind.is_wall() || def.layout == Some(Layout::EdgeLinear));
++            if at_wall_top && floor_at_top(at.pos, placed) {
++                continue;
++            }
++            let to_socket = distance(at.pos, point);
++            if to_socket > SNAP_RADIUS {
++                continue;
++            }
++            let yaw = wrap(at.yaw + rotation_offset(socket.rotation, turns));
++            let candidate = |pose, anchors| Candidate {
++                host: host.id,
++                host_kind: host.def.kind,
++                socket: socket.id,
++                pose,
++                anchors,
++            };
++            let aimed = |other: u64| hit == Some(other);
++            if !is_multi(def) {
++                let pose = Pose { pos: at.pos, yaw };
++                if !rules::duplicate(def, pose, placed) {
++                    let bias = if aimed(host.id) { HIT_BIAS } else { 0.0 };
++                    offer(to_socket + bias, candidate(pose, None));
++                }
++                continue;
++            }
++            if full_span(def, socket, yaw, at.yaw) {
++                let pose = Pose { pos: at.pos, yaw };
++                if !rules::duplicate(def, pose, placed) {
++                    let anchors = count(&anchor_hosts(def, pose, placed, false));
++                    let bias = if aimed(host.id) { HIT_BIAS } else { 0.0 };
++                    let missing = (anchors.required - anchors.matched) as f32;
++                    offer(
++                        missing * 100.0 + to_socket + bias,
++                        candidate(pose, Some(anchors)),
++                    );
++                }
++                continue;
++            }
++            // Em sockets de 90°, orientações alternativas entram com penalidade.
++            let extra: &[u8] = if socket.rotation == RotationMode::Quarter {
++                &[0, 1, 3, 2]
++            } else {
++                &[0]
++            };
++            for anchor in def.anchors {
++                for &step in extra {
++                    let yaw = wrap(yaw + f32::from(step) * FRAC_PI_2);
++                    if !orientation_fits(def.layout, yaw, socket, at.yaw) {
++                        continue;
++                    }
++                    let offset = rotate_xz(*anchor, yaw);
++                    let pose = Pose {
++                        pos: at.pos - Vec3::new(offset.x, 0.0, offset.y),
++                        yaw,
++                    };
++                    if rules::duplicate(def, pose, placed) {
++                        continue;
++                    }
++                    let hosts = anchor_hosts(def, pose, placed, false);
++                    let anchors = count(&hosts);
++                    if anchors.matched == 0 {
++                        continue;
++                    }
++                    let missing = (anchors.required - anchors.matched) as f32;
++                    let penalty = if step == 0 { 0.0 } else { 0.45 };
++                    let bias = if aimed(host.id) || hosts.iter().flatten().any(|h| aimed(h.0)) {
++                        HIT_BIAS
++                    } else {
++                        0.0
++                    };
++                    let blended = distance(pose.pos, point) * 0.65 + to_socket * 0.35;
++                    offer(
++                        missing * 100.0 + penalty + blended + bias,
++                        candidate(pose, Some(anchors)),
++                    );
++                }
++            }
++        }
++    }
++    best.map(|(_, candidate)| candidate)
++}
++
++trait XzDistance {
++    fn xz_distance(self, other: Vec3) -> f32;
++}
++
++impl XzDistance for Vec3 {
++    fn xz_distance(self, other: Vec3) -> f32 {
++        Vec2::new(self.x - other.x, self.z - other.z).length()
++    }
++}
+diff --git a/src/building_view.rs b/src/building_view.rs
+index c6f35f1..b440b2a 100644
+--- a/src/building_view.rs
++++ b/src/building_view.rs
+@@ -16,6 +16,8 @@ struct PieceAssets {
+     wood: Handle<StandardMaterial>,
+     faded: Handle<StandardMaterial>,
+     valid: Handle<StandardMaterial>,
++    /// Posição válida sem encaixe.
++    loose: Handle<StandardMaterial>,
+     invalid: Handle<StandardMaterial>,
+     remove_target: Handle<StandardMaterial>,
+ }
+@@ -101,19 +103,17 @@ fn model(kind: PieceKind, small: bool) -> (VoxelGrid, Vec3) {
+             cell
+         }
+         PieceKind::Slope | PieceKind::DoubleSlope => {
+-            for x in 0..12 {
+-                let along = if kind == PieceKind::Slope {
+-                    x
+-                } else {
+-                    x.min(11 - x)
+-                };
+-                let h = if kind == PieceKind::DoubleSlope {
+-                    along * RISE / 5
++            for i in 0..12 {
++                let color = if i % 2 == 0 { roof } else { wood };
++                g = if kind == PieceKind::DoubleSlope {
++                    // Cumeeira ao longo de Z.
++                    let h = i.min(11 - i) * RISE / 5;
++                    g.fill([i, h, 0], [i + 1, h + 2, 12], color)
+                 } else {
+-                    along * RISE / 12
++                    // Água única com o lado alto em -Z, como nos sockets.
++                    let h = (11 - i) * RISE / 12;
++                    g.fill([0, h, i], [12, h + 2, i + 1], color)
+                 };
+-                let color = if x % 2 == 0 { roof } else { wood };
+-                g = g.fill([x, h, 0], [x + 1, h + 2, 12], color);
+             }
+             cell
+         }
+@@ -144,13 +144,8 @@ fn model(kind: PieceKind, small: bool) -> (VoxelGrid, Vec3) {
+ /// Posição e rotação finais de uma peça no mundo.
+ fn placement(piece: &Structure) -> Transform {
+     use std::f32::consts::FRAC_PI_2;
+-    let c = piece.anchor.center();
+-    let y = match piece.kind {
+-        PieceKind::Foundation => 0.0,
+-        k if k.is_upper() => UPPER + piece.level as f32 * WALL_HEIGHT,
+-        _ => FLOOR + piece.level as f32 * WALL_HEIGHT,
+-    };
+-    let mut t = Transform::from_xyz(c.x, y, c.y).with_rotation(Quat::from_rotation_y(piece.yaw()));
++    let mut t =
++        Transform::from_translation(piece.pos).with_rotation(Quat::from_rotation_y(piece.yaw));
+     if piece.kind == PieceKind::Door {
+         // Dobradiça na lateral do vão; aberta gira 90°.
+         t.translation += t.rotation * Vec3::new(-0.75, 0.0, 0.0);
+@@ -193,6 +188,7 @@ fn setup(
+         wood: material(Color::WHITE),
+         faded: material(Color::srgba(1.0, 1.0, 1.0, 0.28)),
+         valid: material(Color::srgba(0.4, 1.0, 0.5, 0.55)),
++        loose: material(Color::srgba(0.35, 0.7, 1.0, 0.55)),
+         invalid: material(Color::srgba(1.0, 0.25, 0.2, 0.55)),
+         remove_target: material(Color::srgb(1.0, 0.12, 0.08)),
+     });
+@@ -248,10 +244,10 @@ fn ghost(
+     };
+     *visibility = Visibility::Inherited;
+     mesh.0 = assets.meshes[&(preview.piece.kind, preview.piece.small)].clone();
+-    material.0 = if preview.check.is_ok() {
+-        assets.valid.clone()
+-    } else {
+-        assets.invalid.clone()
++    material.0 = match (preview.check, preview.snap) {
++        (Ok(()), Some(_)) => assets.valid.clone(),
++        (Ok(()), None) => assets.loose.clone(),
++        (Err(_), _) => assets.invalid.clone(),
+     };
+     *transform = placement(&preview.piece);
+     // Um pouco maior para não piscar sobre peças já construídas.
+@@ -276,7 +272,7 @@ fn fade(
+             }
+             continue;
+         }
+-        let delta = piece.anchor.center() - player.translation.xz();
++        let delta = piece.center() - player.translation.xz();
+         let near = delta.length() < 4.5;
+         let hides = !build.active
+             && near
+diff --git a/src/ui.rs b/src/ui.rs
+index ee9ef93..7267aa8 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -637,11 +637,16 @@ fn update_hud(
+             (Some(piece), preview) => {
+                 let left = inventory.count(ItemKind::Piece(piece));
+                 let status = preview.and_then(|p| p.check.err()).unwrap_or("");
+-                let mode = if build.free_snap {
+-                    "POSICIONAMENTO LIVRE"
+-                } else {
+-                    "ENCAIXE AUTOMÁTICO"
++                let mut mode = match preview.and_then(|p| p.snap) {
++                    _ if build.free_snap => "POSICIONAMENTO LIVRE".to_string(),
++                    Some(c) => {
++                        format!("ENCAIXE: {} ({})", c.host_kind.name(), c.socket)
++                    }
++                    None => "SEM ENCAIXE".to_string(),
+                 };
++                if let Some(a) = preview.and_then(|p| p.anchors) {
++                    mode += &format!(" apoios {}/{}", a.matched, a.required);
++                }
+                 format!("{} x{left}  [{mode}] {status}", piece.name())
+             }
+             (None, _) => "Slot vazio: abra o inventário (E)".into(),
+diff --git a/tests/building.rs b/tests/building.rs
+index 35ed564..53cd8b0 100644
+--- a/tests/building.rs
++++ b/tests/building.rs
+@@ -84,7 +84,11 @@ fn build(app: &App) -> &BuildState {
+ /// Aponta o cursor para (x, z) no plano da peça e devolve a validação da prévia.
+ fn aim(app: &mut App, kind: PieceKind, x: f32, z: f32, click: bool) -> Result<(), &'static str> {
+     app.world_mut().resource_mut::<BuildState>().assign(0, kind);
+-    let h = if kind.is_upper() { UPPER } else { FLOOR };
++    let h = match kind {
++        PieceKind::Foundation => 0.0,
++        k if k.is_upper() => UPPER,
++        _ => FLOOR,
++    };
+     press(app, |i| {
+         i.use_slot = Some(0);
+         i.aim = Some(Vec3::new(x - h, 0.0, z - h));
+@@ -208,10 +212,8 @@ fn builder_mode_blocks_attacks_and_abilities() {
+ fn placement_rules() {
+     let mut app = builder();
+     use PieceKind::*;
+-    assert_eq!(
+-        aim(&mut app, Wall, 1.5, 0.05, false),
+-        Err("Precisa de uma fundação")
+-    );
++    // Como no original, paredes podem assentar direto no terreno.
++    assert_eq!(aim(&mut app, Wall, 1.5, 0.05, false), Ok(()));
+     assert_eq!(
+         aim(&mut app, Door, 1.5, 0.05, false),
+         Err("Precisa de um batente")
+@@ -225,7 +227,7 @@ fn placement_rules() {
+         Err("Há alguém no caminho")
+     );
+     assert_eq!(
+-        aim(&mut app, Foundation, -10.5, -10.5, false),
++        aim(&mut app, Foundation, -10.4, -10.4, false),
+         Err("Longe demais")
+     );
+     assert_eq!(
+@@ -260,11 +262,10 @@ fn no_stock_no_building() {
+ fn rotation_changes_the_piece() {
+     let mut app = builder();
+     press(&mut app, |i| i.rotate = true);
+-    assert_eq!(build(&app).rot, 1);
++    assert_eq!(build(&app).turns, 1);
+     place(&mut app, PieceKind::Foundation, 1.5, 1.5);
+     let piece = structures(&mut app)[0];
+-    assert_eq!(piece.rot, 1);
+-    assert!(piece.yaw() != 0.0);
++    assert!((piece.yaw - FREE_STEP).abs() < 1e-5);
+ }
+ 
+ #[test]
+@@ -340,36 +341,35 @@ fn roofs_and_gables() {
+     use PieceKind::*;
+     let mut app = builder();
+     place(&mut app, Foundation, 1.5, 1.5);
+-    place(&mut app, Foundation, 4.5, -1.5);
+     place(&mut app, Foundation, 1.5, -1.5);
+-    place(&mut app, Wall, 0.05, 1.5);
+-    place(&mut app, Wall, 0.05, -1.5);
+-    place(&mut app, Wall, 2.95, -1.5);
+-    place(&mut app, Slope, 1.5, 1.5);
+-    // Ponta sul do primeiro módulo "/".
++    place(&mut app, Foundation, 4.5, 1.5);
++    place(&mut app, Wall, 1.5, 2.95);
++    place(&mut app, Wall, 1.5, -2.95);
++    place(&mut app, Wall, 4.5, 2.95);
++    // Mira no topo da parede, do lado de dentro.
++    place(&mut app, Slope, 1.5, 2.8);
+     place(&mut app, Gable, 1.5, 2.95);
+-    assert!(
+-        !structures(&mut app)
+-            .iter()
+-            .any(|s| s.kind == Gable && s.small)
+-    );
+-    place(&mut app, DoubleSlope, 1.5, -1.5);
+-    // Ponta do teto /\ (aresta norte da célula): triângulo pequeno.
++    place(&mut app, DoubleSlope, 1.5, -2.8);
++    // Ponta do teto /\\: triângulo pequeno.
+     place(&mut app, Gable, 1.5, -2.95);
++    place(&mut app, DoubleGable, 4.5, 2.95);
++    let all = structures(&mut app);
++    let gable_at = |z: f32| {
++        *all.iter()
++            .find(|s| s.kind == Gable && (s.pos.z - z).abs() < 0.01)
++            .unwrap()
++    };
++    assert!(!gable_at(3.0).small);
++    assert!(gable_at(-3.0).small);
+     assert!(
+-        structures(&mut app)
+-            .iter()
+-            .any(|s| s.kind == Gable && s.small)
+-    );
+-    // O triângulo duplo agora ocupa apenas uma fundação (uma aresta de 3 m).
+-    place(&mut app, DoubleGable, 1.5, 0.05);
+-    assert!(
+-        structures(&mut app)
+-            .iter()
+-            .any(|s| s.kind == DoubleGable && matches!(s.anchor, Anchor::Edge(_, _)))
++        all.iter()
++            .any(|s| s.kind == DoubleGable && s.pos.distance(Vec3::new(4.5, UPPER, 3.0)) < 0.01)
+     );
++    // Um triângulo pequeno não entra onde já está o duplo.
++    let taken = Structure::new(Gable, Vec3::new(4.5, UPPER, 3.0), 0.0);
++    let existing: Vec<(u64, Structure)> = (1..).zip(all.iter().copied()).collect();
+     assert_eq!(
+-        aim(&mut app, Gable, 1.5, 0.05, false),
++        validate(&taken, true, &existing, &[]).0,
+         Err("Espaço ocupado")
+     );
+ }
+@@ -382,32 +382,6 @@ fn free_build_toggle_and_vertical_stacking() {
+     assert!(build(&app).free_snap, "G desativa a assistência");
+     press(&mut app, |i| i.toggle_free_build = true);
+     assert!(!build(&app).free_snap, "G reativa a assistência");
+-
+-    let foundation = Structure::new(PieceKind::Foundation, Anchor::Cell(IVec2::ZERO), 0);
+-    let ground_wall = Structure::new(
+-        PieceKind::Wall,
+-        Anchor::Edge(IVec2::ZERO, mythforge_frontier::building::Axis::X),
+-        0,
+-    );
+-    let upper_wall = Structure::new_at_level(
+-        PieceKind::Wall,
+-        Anchor::Edge(IVec2::ZERO, mythforge_frontier::building::Axis::X),
+-        0,
+-        1,
+-    );
+-    let ground_pillar = Structure::new(PieceKind::Pillar, Anchor::Corner(IVec2::ZERO), 0);
+-    let upper_pillar =
+-        Structure::new_at_level(PieceKind::Pillar, Anchor::Corner(IVec2::ZERO), 0, 1);
+-    let base = [foundation, ground_wall, ground_pillar];
+-    assert_eq!(validate(&upper_wall, &base, &[]), Ok(()));
+-    assert_eq!(validate(&upper_pillar, &base, &[]), Ok(()));
+-}
+-
+-#[test]
+-fn double_gable_anchor_is_one_foundation_wide() {
+-    let anchor = snap(PieceKind::DoubleGable, Vec2::new(1.5, 0.0));
+-    assert!(matches!(anchor, Anchor::Edge(_, _)));
+-    assert!((anchor.center().x - 1.5).abs() < 0.01);
+ }
+ 
+ #[test]
+@@ -418,13 +392,8 @@ fn foundation_uses_continuous_position_without_nearby_socket() {
+         Ok(())
+     );
+     let preview = build(&app).preview.unwrap();
+-    match preview.piece.anchor {
+-        Anchor::World(point) => {
+-            assert!((point.x - 1.1).abs() < 0.001);
+-            assert!((point.y - 1.2).abs() < 0.001);
+-        }
+-        other => panic!("fallback automático alterou a posição: {other:?}"),
+-    }
++    assert!(preview.snap.is_none());
++    assert!(preview.piece.pos.distance(Vec3::new(1.1, 0.0, 1.2)) < 0.001);
+ }
+ 
+ #[test]
+@@ -443,7 +412,7 @@ fn placement_selects_the_wall_level_above_the_aimed_wall() {
+     });
+     let preview = build(&app).preview.unwrap();
+     assert_eq!(preview.check, Ok(()));
+-    assert_eq!(preview.piece.level, 1);
++    assert!((preview.piece.pos.y - UPPER).abs() < 0.001);
+ 
+     press(&mut app, |i| {
+         i.attack = true;
+@@ -452,7 +421,7 @@ fn placement_selects_the_wall_level_above_the_aimed_wall() {
+     assert!(
+         structures(&mut app)
+             .iter()
+-            .any(|s| s.kind == Wall && s.level == 1)
++            .any(|s| s.kind == Wall && s.pos.y > 3.0)
+     );
+ }
+ 
+@@ -467,7 +436,7 @@ fn free_mode_allows_independent_walls_without_defining_an_axis() {
+         .into_iter()
+         .find(|s| s.kind == PieceKind::Wall)
+         .unwrap();
+-    assert!(matches!(wall.anchor, Anchor::Free(_)));
++    assert_eq!(wall.pos.y, 0.0, "livre: assenta onde o cursor está");
+ 
+     place(&mut app, PieceKind::Pillar, 2.0, 0.05);
+     assert!(
+@@ -489,12 +458,12 @@ fn pillar_auto_snaps_to_a_free_foundation_corner() {
+         .into_iter()
+         .find(|s| s.kind == PieceKind::Foundation)
+         .unwrap();
+-    let corner = foundation.anchor.center() + Vec2::splat(-CELL * 0.5);
++    let corner = foundation.center() + Vec2::splat(-CELL * 0.5);
+ 
+     let check = aim(&mut app, PieceKind::Pillar, corner.x, corner.y, false);
+     assert_eq!(check, Ok(()));
+     let preview = build(&app).preview.unwrap();
+-    assert!(preview.piece.anchor.center().distance(corner) < 0.001);
++    assert!(preview.piece.center().distance(corner) < 0.001);
+ }
+ 
+ #[test]
+@@ -504,18 +473,17 @@ fn wall_snap_respects_the_rotation_of_a_free_foundation() {
+     let e = enemy(&mut app);
+     set_pos(&mut app, p, 2.5, 2.5);
+     set_pos(&mut app, e, -10.0, 10.0);
+-    press(&mut app, |i| i.rotate = true);
++    for _ in 0..4 {
++        press(&mut app, |i| i.rotate = true);
++    }
+     place(&mut app, PieceKind::Foundation, 6.0, 6.0);
+ 
+     // A borda norte local, após 90°, fica no lado oeste do mundo.
+     let check = aim(&mut app, PieceKind::Wall, 4.5, 6.0, false);
+     assert_eq!(check, Ok(()));
+     let preview = build(&app).preview.unwrap();
+-    assert!(preview.piece.anchor.center().distance(Vec2::new(4.5, 6.0)) < 0.001);
+-    assert_eq!(
+-        preview.piece.rot, 3,
+-        "R aplica a inversão de 180° do socket da parede"
+-    );
++    assert!(preview.piece.center().distance(Vec2::new(4.5, 6.0)) < 0.001);
++    assert!((preview.piece.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+ }
+ 
+ #[test]
+@@ -525,8 +493,8 @@ fn adjacent_foundations_snap_edge_to_edge_without_grid_origin() {
+     let check = aim(&mut app, PieceKind::Foundation, 4.1, 1.2, false);
+     assert_eq!(check, Ok(()));
+     let preview = build(&app).preview.unwrap();
+-    assert!(preview.piece.anchor.center().distance(Vec2::new(4.1, 1.2)) < 0.001);
+-    assert!(matches!(preview.piece.anchor, Anchor::World(_)));
++    assert!(preview.piece.center().distance(Vec2::new(4.1, 1.2)) < 0.001);
++    assert!(preview.snap.is_some());
+ }
+ 
+ #[test]
+@@ -537,7 +505,7 @@ fn foundation_placed_freely_auto_snaps_wall_to_its_edge() {
+         .into_iter()
+         .find(|s| s.kind == PieceKind::Foundation)
+         .unwrap();
+-    let origin = foundation.anchor.center();
++    let origin = foundation.center();
+ 
+     // Mira para perto da borda: o snap automático alinha a parede sem G.
+     press(&mut app, |i| {
+@@ -550,7 +518,25 @@ fn foundation_placed_freely_auto_snaps_wall_to_its_edge() {
+         "parede não encaixou: {:?}",
+         preview.check
+     );
+-    assert!((preview.piece.anchor.center().x - (origin.x + CELL * 0.5)).abs() < 0.001);
+-    assert!((preview.piece.anchor.center().y - origin.y).abs() < 0.001);
+-    assert_eq!(preview.piece.rot, 1);
++    assert!((preview.piece.center().x - (origin.x + CELL * 0.5)).abs() < 0.001);
++    assert!((preview.piece.center().y - origin.y).abs() < 0.001);
++    assert!((preview.piece.yaw.abs() - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
++}
++
++#[test]
++fn confirmation_builds_exactly_the_previewed_transform() {
++    use PieceKind::*;
++    let mut app = builder();
++    // Posição quebrada e rotação fora dos 90°: qualquer recálculo apareceria.
++    press(&mut app, |i| i.rotate = true);
++    for (kind, x, z) in [
++        (Foundation, 1.13, 1.27),
++        (Wall, 1.6, 1.3),
++        (Pillar, 0.4, 0.5),
++    ] {
++        aim(&mut app, kind, x, z, false).unwrap();
++        let shown = build(&app).preview.unwrap().piece;
++        aim(&mut app, kind, x, z, true).unwrap();
++        assert!(structures(&mut app).contains(&shown), "{kind:?}");
++    }
+ }
+diff --git a/tests/snap.rs b/tests/snap.rs
+new file mode 100644
+index 0000000..2a2670c
+--- /dev/null
++++ b/tests/snap.rs
+@@ -0,0 +1,401 @@
++//! Motor de encaixe: posições, rotações e regras estruturais, sem ECS.
++use std::f32::consts::{FRAC_PI_2, PI};
++
++use bevy::prelude::*;
++use mythforge_frontier::building::{
++    PieceKind::*,
++    catalog::{self, Layout, PieceDef, RotationMode, SocketDef, SocketType},
++    snap::{self, Placed, Pose},
++    *,
++};
++
++type World = Vec<(u64, Structure)>;
++
++fn world(pieces: &[(PieceKind, Vec3, f32)]) -> World {
++    pieces
++        .iter()
++        .enumerate()
++        .map(|(i, &(kind, pos, yaw))| (i as u64 + 1, Structure::new(kind, pos, yaw)))
++        .collect()
++}
++
++/// Ponto do chão que faz o cursor passar por `target`.
++fn ground(target: Vec3) -> Vec3 {
++    target - Vec3::splat(target.y)
++}
++
++fn aim(kind: PieceKind, target: Vec3, turns: u8, world: &World) -> Preview {
++    plan(kind, ground(target), turns, false, world, &[])
++}
++
++fn at(x: f32, y: f32, z: f32) -> Vec3 {
++    Vec3::new(x, y, z)
++}
++
++fn local(yaw: f32, x: f32, y: f32, z: f32) -> Vec3 {
++    Pose {
++        pos: Vec3::ZERO,
++        yaw,
++    }
++    .point(at(x, y, z))
++}
++
++#[track_caller]
++fn same(preview: &Preview, pos: Vec3, yaw: f32) {
++    assert!(
++        preview.piece.pos.distance(pos) < 1e-3,
++        "posição {} != {pos}",
++        preview.piece.pos
++    );
++    assert!(
++        snap::wrap(preview.piece.yaw - yaw).abs() < 1e-3,
++        "yaw {} != {yaw}",
++        preview.piece.yaw
++    );
++}
++
++const YAWS: [f32; 4] = [0.0, FRAC_PI_2, PI, -FRAC_PI_2];
++
++fn base(yaw: f32) -> World {
++    world(&[(Foundation, Vec3::ZERO, yaw)])
++}
++
++#[test]
++fn foundation_is_continuous_without_hosts() {
++    let p = aim(Foundation, at(1.13, 0.0, -2.71), 0, &vec![]);
++    assert!(p.snap.is_none());
++    assert_eq!(p.check, Ok(()));
++    same(&p, at(1.13, 0.0, -2.71), 0.0);
++}
++
++#[test]
++fn adjacent_foundations_on_every_side_and_rotation() {
++    for yaw in YAWS.into_iter().chain([0.3]) {
++        for (x, z) in [(0.0, -3.0), (0.0, 3.0), (3.0, 0.0), (-3.0, 0.0)] {
++            let target = local(yaw, x, 0.0, z);
++            let p = aim(Foundation, target + at(0.3, 0.0, 0.2), 0, &base(yaw));
++            assert_eq!(p.check, Ok(()));
++            same(&p, target, yaw);
++        }
++    }
++}
++
++#[test]
++fn walls_on_all_four_edges_of_rotated_foundations() {
++    // (borda local, rotação local do socket)
++    let edges = [
++        ((0.0, -1.5), 0.0),
++        ((0.0, 1.5), PI),
++        ((1.5, 0.0), -FRAC_PI_2),
++        ((-1.5, 0.0), FRAC_PI_2),
++    ];
++    for yaw in YAWS {
++        for ((x, z), socket_yaw) in edges {
++            for kind in [Wall, WindowWall, Doorway] {
++                // Mira um pouco para dentro da fundação, sobre o topo dela.
++                let target = local(yaw, x * 0.8, FLOOR, z * 0.8);
++                let p = aim(kind, target, 0, &base(yaw));
++                assert_eq!(p.check, Ok(()), "{kind:?} {yaw} {x} {z}");
++                same(&p, local(yaw, x, FLOOR, z), yaw + socket_yaw);
++                let flipped = aim(kind, target, 1, &base(yaw));
++                same(&flipped, p.piece.pos, p.piece.yaw + PI);
++            }
++        }
++    }
++}
++
++#[test]
++fn pillars_on_corners_rotate_by_quarters() {
++    for yaw in YAWS {
++        for (x, z) in [(-1.5, -1.5), (1.5, -1.5), (-1.5, 1.5), (1.5, 1.5)] {
++            for turns in 0..4 {
++                let p = aim(
++                    Pillar,
++                    local(yaw, x * 0.9, FLOOR, z * 0.9),
++                    turns,
++                    &base(yaw),
++                );
++                assert_eq!(p.check, Ok(()));
++                same(
++                    &p,
++                    local(yaw, x, FLOOR, z),
++                    yaw + f32::from(turns) * FRAC_PI_2,
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn door_fits_only_in_the_doorway() {
++    for yaw in YAWS {
++        let pos = at(0.0, FLOOR, -1.5);
++        let mut w = base(0.0);
++        w.push((2, Structure::new(Doorway, pos, yaw)));
++        let p = aim(Door, pos + local(yaw, 0.9, 1.0, 0.0), 0, &w);
++        assert_eq!(p.check, Ok(()));
++        same(&p, pos, yaw);
++        assert_eq!(p.snap.unwrap().socket, "door_slot");
++        w.push((3, p.piece));
++        let again = aim(Door, pos + local(yaw, 0.9, 1.0, 0.0), 0, &w);
++        assert!(again.check.is_err(), "porta duplicada");
++    }
++    let mut w = base(0.0);
++    w.push((2, Structure::new(Wall, at(0.0, FLOOR, -1.5), 0.0)));
++    let p = aim(Door, at(0.0, 1.0, -1.5), 0, &w);
++    assert!(p.snap.is_none());
++    assert_eq!(p.check, Err("Precisa de um batente"));
++}
++
++#[test]
++fn hit_structure_wins_between_shared_sockets() {
++    // As duas fundações oferecem a mesma borda em x = 1,5, com rotações opostas.
++    let w = world(&[
++        (Foundation, Vec3::ZERO, 0.0),
++        (Foundation, at(3.0, 0.0, 0.0), 0.0),
++    ]);
++    let left = aim(Wall, at(1.2, FLOOR, 0.0), 0, &w);
++    let right = aim(Wall, at(1.8, FLOOR, 0.0), 0, &w);
++    assert_eq!(left.snap.unwrap().host, 1);
++    assert_eq!(right.snap.unwrap().host, 2);
++    same(&left, at(1.5, FLOOR, 0.0), -FRAC_PI_2);
++    same(&right, at(1.5, FLOOR, 0.0), FRAC_PI_2);
++}
++
++#[test]
++fn selection_is_stable_near_many_candidates() {
++    let mut w = world(&[
++        (Foundation, Vec3::ZERO, 0.0),
++        (Foundation, at(3.0, 0.0, 0.0), 0.0),
++        (Foundation, at(0.0, 0.0, 3.0), 0.0),
++        (Foundation, at(3.0, 0.0, 3.0), 0.0),
++    ]);
++    let sweep = |w: &World| -> Vec<(u64, &'static str)> {
++        (0..=60)
++            .map(|i| {
++                let target = at(1.2 + i as f32 * 0.01, FLOOR, 0.4);
++                let c = aim(Wall, target, 0, w).snap.unwrap();
++                (c.host, c.socket)
++            })
++            .collect()
++    };
++    let first = sweep(&w);
++    let changes = first.windows(2).filter(|p| p[0] != p[1]).count();
++    assert!(changes <= 1, "oscilou: {first:?}");
++    w.reverse();
++    assert_eq!(first, sweep(&w), "a ordem da consulta não pode importar");
++}
++
++#[test]
++fn incompatible_sockets_are_ignored() {
++    // Uma fundação não tem socket para porta, telhado ou triângulo.
++    for kind in [Door, Slope, DoubleSlope, Gable] {
++        let p = aim(kind, at(0.0, FLOOR, -1.4), 0, &base(0.0));
++        assert!(p.snap.is_none(), "{kind:?}");
++    }
++}
++
++#[test]
++fn occupied_socket_is_skipped_and_duplicates_rejected() {
++    let mut w = base(0.0);
++    let first = aim(Wall, at(0.0, FLOOR, -1.2), 0, &w);
++    w.push((2, first.piece));
++    let (check, _) = validate(&first.piece, true, &w, &[]);
++    assert_eq!(check, Err("Espaço ocupado"));
++    let next = aim(Wall, at(0.0, FLOOR, -1.2), 0, &w);
++    if let Some(c) = next.snap {
++        assert!(c.pose.pos.distance(first.piece.pos) > 0.3);
++    }
++}
++
++#[test]
++fn free_mode_has_no_magnet_but_keeps_support_rules() {
++    let w = base(0.0);
++    let p = plan(Wall, ground(at(0.2, FLOOR, -1.3)), 0, true, &w, &[]);
++    assert!(p.snap.is_none());
++    same(&p, at(0.2, FLOOR, -1.3), 0.0);
++    assert_eq!(p.check, Ok(()));
++    let turned = plan(Wall, ground(at(0.2, FLOOR, -1.3)), 3, true, &w, &[]);
++    same(&turned, at(0.2, FLOOR, -1.3), 3.0 * FREE_STEP);
++    for kind in [Ceiling, Slope, DoubleSlope, Gable, DoubleGable] {
++        let p = plan(kind, at(6.0, 0.0, 6.0), 0, true, &w, &[]);
++        assert_eq!(p.check, Err("Sem sustentação"), "{kind:?}");
++    }
++    // Peça suspensa construída à mão também é recusada.
++    let floating = Structure::new(Wall, at(6.0, 2.0, 6.0), 0.0);
++    assert_eq!(
++        validate(&floating, false, &w, &[]).0,
++        Err("Sem sustentação")
++    );
++}
++
++#[test]
++fn vertical_stacking_with_and_without_a_floor() {
++    for yaw in YAWS {
++        let pos = local(yaw, 0.0, FLOOR, -1.5);
++        let mut w = base(yaw);
++        w.push((2, Structure::new(Wall, pos, yaw)));
++        // Mirar a parte de cima da parede escolhe o socket do topo.
++        let up = aim(Wall, pos + local(yaw, 0.0, 2.6, 0.0), 0, &w);
++        assert_eq!(up.check, Ok(()));
++        same(&up, pos + Vec3::Y * WALL_HEIGHT, yaw);
++
++        let deck = aim(Ceiling, pos + local(yaw, 0.0, 2.8, 0.0), 0, &w);
++        assert_eq!(deck.check, Ok(()));
++        assert!((deck.piece.pos.y - UPPER).abs() < 1e-3);
++        w.push((3, deck.piece));
++        // Com o piso, a parede de cima apoia na borda dele.
++        let edge = deck.piece.pos + local(deck.piece.yaw, 0.0, FLOOR, -1.4);
++        let second = aim(Wall, edge, 0, &w);
++        assert_eq!(second.check, Ok(()));
++        assert!((second.piece.pos.y - (UPPER + FLOOR)).abs() < 1e-3);
++    }
++}
++
++#[test]
++fn floors_lose_stability_away_from_their_supports() {
++    let mut w = base(0.0);
++    w.push((2, Structure::new(Wall, at(0.0, FLOOR, -1.5), 0.0)));
++    for i in 0..5 {
++        let floor = Structure::new(Ceiling, at(i as f32 * CELL, UPPER, 0.0), 0.0);
++        let check = validate(&floor, true, &w, &[]).0;
++        assert_eq!(check.is_ok(), i < 3, "vão {i}: {check:?}");
++        w.push((3 + i, floor));
++    }
++}
++
++#[test]
++fn every_rotation_mode() {
++    let p = |turns| aim(Wall, at(0.0, FLOOR, -1.2), turns, &base(0.0)).piece.yaw;
++    assert!((snap::wrap(p(1) - p(0)).abs() - PI).abs() < 1e-4);
++    let q = |turns| {
++        aim(Foundation, at(3.0, 0.0, 0.0), turns, &base(0.0))
++            .piece
++            .yaw
++    };
++    for turns in 0..4 {
++        assert!(snap::wrap(q(turns) - f32::from(turns) * FRAC_PI_2).abs() < 1e-4);
++    }
++    static LOCKED: [SocketDef; 1] = [SocketDef {
++        id: "fixo",
++        socket_type: SocketType::WallFacade,
++        accepts: &[Wall],
++        pos: Vec3::ZERO,
++        yaw: 0.5,
++        provides_support: true,
++        rotation: RotationMode::Locked,
++        span: 1,
++    }];
++    let host = PieceDef {
++        sockets: &LOCKED,
++        ..*catalog::def(Foundation)
++    };
++    let placed = [host_at(1, Vec3::ZERO, 0.2, &host)];
++    for turns in 0..4 {
++        let c = snap::find(catalog::def(Wall), Vec3::ZERO, None, turns, &placed).unwrap();
++        assert!((c.pose.yaw - 0.7).abs() < 1e-4);
++    }
++}
++
++fn host_at(id: u64, pos: Vec3, yaw: f32, def: &PieceDef) -> Placed<'_> {
++    Placed {
++        id,
++        pose: Pose { pos, yaw },
++        def,
++    }
++}
++
++// Nenhuma peça do jogo ocupa vários vãos ainda: estas existem só nos testes.
++static TWO: [Vec2; 2] = [Vec2::new(-1.5, 0.0), Vec2::new(1.5, 0.0)];
++static THREE: [Vec2; 3] = [
++    Vec2::new(-3.0, 0.0),
++    Vec2::new(0.0, 0.0),
++    Vec2::new(3.0, 0.0),
++];
++static FOUR: [Vec2; 4] = [
++    Vec2::new(-1.5, -1.5),
++    Vec2::new(1.5, -1.5),
++    Vec2::new(-1.5, 1.5),
++    Vec2::new(1.5, 1.5),
++];
++
++fn wide(anchors: &'static [Vec2], kind: PieceKind, layout: Layout) -> PieceDef {
++    PieceDef {
++        anchors,
++        layout: Some(layout),
++        size: at(6.0, 3.0, 0.5),
++        ..*catalog::def(kind)
++    }
++}
++
++#[test]
++fn wide_walls_need_every_support() {
++    let found = catalog::def(Foundation);
++    for (anchors, bays) in [(&TWO[..], 2), (&THREE[..], 3)] {
++        let def = wide(anchors, Wall, Layout::EdgeLinear);
++        for yaw in YAWS {
++            let start = -(bays as f32 - 1.0) * 1.5;
++            let row: Vec<Placed> = (0..bays)
++                .map(|i| {
++                    let pos = local(yaw, start + i as f32 * CELL, 0.0, 0.0);
++                    host_at(i as u64 + 1, pos, yaw, found)
++                })
++                .collect();
++            let target = local(yaw, 0.0, FLOOR, -1.5);
++            let full = snap::find(&def, target, None, 0, &row).unwrap();
++            let anchors = full.anchors.unwrap();
++            assert_eq!((anchors.matched, anchors.required), (bays, bays));
++            assert!(full.pose.pos.distance(target) < 1e-3, "{}", full.pose.pos);
++            assert!(snap::colinear(full.pose.yaw, yaw));
++
++            let hosts = snap::anchor_hosts(&def, full.pose, &row, false);
++            let mut unique = hosts.clone();
++            unique.dedup();
++            assert_eq!(unique.len(), bays, "socket reutilizado");
++
++            let missing = &row[1..];
++            let partial = snap::find(&def, target, None, 0, missing).unwrap();
++            assert!(!partial.anchors.unwrap().complete());
++            assert!(!rules::free_anchors(&def, full.pose, missing).complete());
++            assert!(rules::free_anchors(&def, full.pose, &row).complete());
++        }
++    }
++}
++
++#[test]
++fn two_by_two_grid_and_full_span_socket() {
++    let found = catalog::def(Foundation);
++    let grid: Vec<Placed> = FOUR
++        .iter()
++        .enumerate()
++        .map(|(i, a)| host_at(i as u64 + 1, at(a.x, 0.0, a.y), 0.0, found))
++        .collect();
++    let slab = wide(&FOUR, Ceiling, Layout::BayGrid);
++    let pose = Pose {
++        pos: Vec3::ZERO,
++        yaw: 0.0,
++    };
++    assert!(rules::free_anchors(&slab, pose, &grid).complete());
++    assert!(!rules::free_anchors(&slab, pose, &grid[..1]).complete());
++
++    static SPAN: [SocketDef; 1] = [SocketDef {
++        id: "vao_inteiro",
++        socket_type: SocketType::WallFacade,
++        accepts: &[Wall],
++        pos: Vec3::new(0.0, 2.0, 0.0),
++        yaw: 0.0,
++        provides_support: true,
++        rotation: RotationMode::Locked,
++        span: 2,
++    }];
++    let host = PieceDef {
++        sockets: &SPAN,
++        anchors: &TWO,
++        ..*found
++    };
++    let awning = wide(&TWO, Wall, Layout::FacadeLinear);
++    let placed = [host_at(1, Vec3::ZERO, 0.0, &host)];
++    let c = snap::find(&awning, at(0.0, 2.0, 0.0), None, 0, &placed).unwrap();
++    assert!(c.anchors.unwrap().complete());
++    assert_eq!(c.pose.pos, at(0.0, 2.0, 0.0));
++}

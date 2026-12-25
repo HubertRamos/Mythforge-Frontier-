@@ -637,11 +637,16 @@ fn update_hud(
             (Some(piece), preview) => {
                 let left = inventory.count(ItemKind::Piece(piece));
                 let status = preview.and_then(|p| p.check.err()).unwrap_or("");
-                let mode = if build.free_snap {
-                    "POSICIONAMENTO LIVRE"
-                } else {
-                    "ENCAIXE AUTOMÁTICO"
+                let mut mode = match preview.and_then(|p| p.snap) {
+                    _ if build.free_snap => "POSICIONAMENTO LIVRE".to_string(),
+                    Some(c) => {
+                        format!("ENCAIXE: {} ({})", c.host_kind.name(), c.socket)
+                    }
+                    None => "SEM ENCAIXE".to_string(),
                 };
+                if let Some(a) = preview.and_then(|p| p.anchors) {
+                    mode += &format!(" apoios {}/{}", a.matched, a.required);
+                }
                 format!("{} x{left}  [{mode}] {status}", piece.name())
             }
             (None, _) => "Slot vazio: abra o inventário (E)".into(),

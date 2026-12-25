@@ -215,7 +215,10 @@ fn move_bolts(
         let steps = (travel / 0.4).ceil().max(1.0) as u32;
         for _ in 0..steps {
             transform.translation += bolt.dir * travel / steps as f32;
-            if walls.iter().any(|r| r.contains(transform.translation.xz())) {
+            if walls
+                .iter()
+                .any(|r| r.distance(transform.translation.xz()) <= 0.0)
+            {
                 bolt.life = 0.0;
                 break;
             }

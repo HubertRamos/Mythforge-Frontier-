@@ -16,6 +16,8 @@ struct PieceAssets {
     wood: Handle<StandardMaterial>,
     faded: Handle<StandardMaterial>,
     valid: Handle<StandardMaterial>,
+    /// Posição válida sem encaixe.
+    loose: Handle<StandardMaterial>,
     invalid: Handle<StandardMaterial>,
     remove_target: Handle<StandardMaterial>,
 }
@@ -101,19 +103,17 @@ fn model(kind: PieceKind, small: bool) -> (VoxelGrid, Vec3) {
             cell
         }
         PieceKind::Slope | PieceKind::DoubleSlope => {
-            for x in 0..12 {
-                let along = if kind == PieceKind::Slope {
-                    x
+            for i in 0..12 {
+                let color = if i % 2 == 0 { roof } else { wood };
+                g = if kind == PieceKind::DoubleSlope {
+                    // Cumeeira ao longo de Z.
+                    let h = i.min(11 - i) * RISE / 5;
+                    g.fill([i, h, 0], [i + 1, h + 2, 12], color)
                 } else {
-                    x.min(11 - x)
+                    // Água única com o lado alto em -Z, como nos sockets.
+                    let h = (11 - i) * RISE / 12;
+                    g.fill([0, h, i], [12, h + 2, i + 1], color)
                 };
-                let h = if kind == PieceKind::DoubleSlope {
-                    along * RISE / 5
-                } else {
-                    along * RISE / 12
-                };
-                let color = if x % 2 == 0 { roof } else { wood };
-                g = g.fill([x, h, 0], [x + 1, h + 2, 12], color);
             }
             cell
         }
@@ -144,13 +144,8 @@ fn model(kind: PieceKind, small: bool) -> (VoxelGrid, Vec3) {
 /// Posição e rotação finais de uma peça no mundo.
 fn placement(piece: &Structure) -> Transform {
     use std::f32::consts::FRAC_PI_2;
-    let c = piece.anchor.center();
-    let y = match piece.kind {
-        PieceKind::Foundation => 0.0,
-        k if k.is_upper() => UPPER + piece.level as f32 * WALL_HEIGHT,
-        _ => FLOOR + piece.level as f32 * WALL_HEIGHT,
-    };
-    let mut t = Transform::from_xyz(c.x, y, c.y).with_rotation(Quat::from_rotation_y(piece.yaw()));
+    let mut t =
+        Transform::from_translation(piece.pos).with_rotation(Quat::from_rotation_y(piece.yaw));
     if piece.kind == PieceKind::Door {
         // Dobradiça na lateral do vão; aberta gira 90°.
         t.translation += t.rotation * Vec3::new(-0.75, 0.0, 0.0);
@@ -193,6 +188,7 @@ fn setup(
         wood: material(Color::WHITE),
         faded: material(Color::srgba(1.0, 1.0, 1.0, 0.28)),
         valid: material(Color::srgba(0.4, 1.0, 0.5, 0.55)),
+        loose: material(Color::srgba(0.35, 0.7, 1.0, 0.55)),
         invalid: material(Color::srgba(1.0, 0.25, 0.2, 0.55)),
         remove_target: material(Color::srgb(1.0, 0.12, 0.08)),
     });
@@ -248,10 +244,10 @@ fn ghost(
     };
     *visibility = Visibility::Inherited;
     mesh.0 = assets.meshes[&(preview.piece.kind, preview.piece.small)].clone();
-    material.0 = if preview.check.is_ok() {
-        assets.valid.clone()
-    } else {
-        assets.invalid.clone()
+    material.0 = match (preview.check, preview.snap) {
+        (Ok(()), Some(_)) => assets.valid.clone(),
+        (Ok(()), None) => assets.loose.clone(),
+        (Err(_), _) => assets.invalid.clone(),
     };
     *transform = placement(&preview.piece);
     // Um pouco maior para não piscar sobre peças já construídas.
@@ -276,7 +272,7 @@ fn fade(
             }
             continue;
         }
-        let delta = piece.anchor.center() - player.translation.xz();
+        let delta = piece.center() - player.translation.xz();
         let near = delta.length() < 4.5;
         let hides = !build.active
             && near

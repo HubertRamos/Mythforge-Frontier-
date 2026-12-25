@@ -47,9 +47,21 @@ mostrar peças; para trocar, abra o inventário (E) e leve uma peça até a file
 construção. A prévia fica verde quando a posição é válida e vermelha quando não é, com o
 motivo acima da hotbar. Cada peça posta sai do inventário.
 
-- Fundações vão no chão, em grade de 3 m. Pilares e paredes exigem fundação.
-- A porta exige um batente. Tetos exigem parede ou pilar (ou um teto vizinho apoiado).
-- O triângulo se ajusta à ponta do teto `/\`; coloque o teto antes dele.
+As peças se encaixam por sockets, como no MythForge original: cada peça declara os pontos
+onde aceita outras, já na orientação dela (não há grade global). O cursor acerta o volume
+real das estruturas e a peça apontada tem prioridade. Para pôr algo em cima, mire na peça
+que vai sustentar (o topo da parede, por exemplo).
+
+- **G** alterna encaixe automático e posicionamento livre. O HUD mostra o socket usado; a
+  prévia fica verde (encaixada), azul (válida, sem encaixe) ou vermelha (inválida).
+- **R** gira: 90° ou 180° conforme o socket, 22,5° fora do encaixe.
+- Fundações, pilares e paredes podem assentar no terreno. As demais precisam de apoio, também
+  no modo livre.
+- Pisos ("teto reto") avançam até três vãos além do apoio.
+- A porta exige um batente. O triângulo se ajusta à ponta do teto `/\\`; coloque o teto antes.
+
+Os sockets ficam em `src/building/catalog.rs`, a busca em `snap.rs`, suporte e colisão em
+`rules.rs` e o raio do cursor em `raycast.rs`.
 
 ## Organização
 
@@ -58,7 +70,7 @@ motivo acima da hotbar. Cada peça posta sai do inventário.
 | `config.rs` | Todo o balanceamento |
 | `player.rs`, `combat.rs`, `abilities.rs`, `enemy.rs` | Regras de jogo |
 | `progression.rs`, `inventory.rs` | EXP, níveis e itens |
-| `building.rs`, `building_view.rs` | Encaixe e regras de construção; malhas e prévia |
+| `building.rs`, `building/`, `building_view.rs` | Encaixe e regras de construção; malhas e prévia |
 | `voxel_models.rs`, `animation.rs`, `arena.rs`, `camera.rs` | Cena 3D |
 | `ui.rs`, `effects.rs`, `audio.rs` | HUD, efeitos e som |
 
@@ -72,7 +84,8 @@ e cada parte do corpo é uma única malha só com as faces visíveis.
 ## Limitações conhecidas
 
 - Um inimigo por vez, sem desvio de obstáculos (ele desliza nas paredes, mas não contorna).
-- Construção com um só andar, sem demolir peças nem repor estoque.
+- Remover o apoio de uma construção não derruba o que estava sobre ele.
+- Peças largas (vários vãos) são suportadas pelo encaixe, mas o jogo ainda não tem nenhuma.
 - Não há ferramentas; a única arma é a Espada de Ferro.
 - Nada é salvo entre execuções.
 - Sem menu, pausa dedicada, controle (gamepad) ou remapeamento de teclas.
